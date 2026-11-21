@@ -1,7 +1,9 @@
 // Stands in for claude in the conformance suite: draws the input box, dialog and
 // busy footer the screen reader keys on, records every submitted line, and takes
 // orders from a control file so a test can put a draft or a dialog on screen.
-import { appendFileSync, readFileSync, statSync } from 'node:fs'
+import { appendFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 type State = 'prompt' | 'busy' | 'dialog'
 
@@ -14,6 +16,19 @@ let draft = ''
 let suggestion = ''
 let reply = 'fake claude ready'
 let ctlRead = 0
+
+// Claude Code's own bookkeeping, which the transcript tail reads: a descriptor
+// per live pid naming the session, and the session's JSONL.
+const resumed = process.argv.indexOf('--resume')
+const SESSION_ID = resumed !== -1 ? process.argv[resumed + 1] : `fake-${process.pid}-${Date.now()}`
+const TRANSCRIPT = join(homedir(), '.claude', 'projects', process.cwd().replace(/\//g, '-'), `${SESSION_ID}.jsonl`)
+mkdirSync(join(homedir(), '.claude', 'sessions'), { recursive: true })
+mkdirSync(join(TRANSCRIPT, '..'), { recursive: true })
+writeFileSync(join(homedir(), '.claude', 'sessions', `${process.pid}.json`), JSON.stringify({ sessionId: SESSION_ID, cwd: process.cwd() }))
+
+function transcribe(record: Record<string, unknown>): void {
+  appendFileSync(TRANSCRIPT, JSON.stringify({ ...record, timestamp: new Date().toISOString() }) + '\n')
+}
 
 function record(entry: Record<string, string>): void {
   if (LOG) appendFileSync(LOG, JSON.stringify(entry) + '\n')
@@ -42,6 +57,7 @@ function submit(): void {
   draft = ''
   if (text === '') return
   record({ submitted: text })
+  transcribe({ type: 'user', message: { content: text } })
   if (text === '/dialog') {
     state = 'dialog'
     return
@@ -49,6 +65,7 @@ function submit(): void {
   state = 'busy'
   setTimeout(() => {
     reply = `got: ${text}`
+    transcribe({ type: 'assistant', message: { content: [{ type: 'text', text: reply }, { type: 'tool_use', name: 'Read' }] } })
     state = 'prompt'
     render()
   }, BUSY_MS)
@@ -86,6 +103,9 @@ function control(line: string): void {
   else if (cmd === 'suggest') suggestion = arg
   else if (cmd === 'dialog' || cmd === 'prompt' || cmd === 'busy') state = cmd
   else if (cmd === 'exit') process.exit(0)
+  else if (cmd === 'spam') {
+    for (let i = 1; i <= Number(arg); i++) process.stdout.write(`spam line ${i}\r\n`)
+  }
   render()
 }
 
@@ -102,6 +122,7 @@ function pollControl(): void {
   } catch {}
 }
 
+record({ started: process.argv.slice(2).join(' ') })
 process.stdin.setRawMode?.(true)
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', input)

@@ -51,6 +51,12 @@ async function until<T>(what: string, ms: number, probe: () => T | undefined | P
 
 let sessions = 0
 
+export interface StartOptions {
+  yolo?: boolean
+  outbox?: 'drain' | 'through'
+  claudeArgs?: string[]
+}
+
 export class Session {
   readonly name = `c2cconf${process.pid}x${sessions++}`
   readonly token = `t${process.pid}${Date.now().toString(36)}`
@@ -61,13 +67,13 @@ export class Session {
   #env: NodeJS.ProcessEnv = {}
   #bozos: Bozo[] = []
 
-  static async start({ yolo = false }: { yolo?: boolean } = {}): Promise<Session> {
+  static async start(opts: StartOptions = {}): Promise<Session> {
     const session = new Session()
-    await session.#start(yolo)
+    await session.#start(opts)
     return session
   }
 
-  async #start(yolo: boolean): Promise<void> {
+  async #start({ yolo = false, outbox, claudeArgs = [] }: StartOptions): Promise<void> {
     this.#root = await mkdtemp('/tmp/c2c-')
     const home = join(this.#root, 'home')
     const bin = join(this.#root, 'bin')
@@ -90,7 +96,8 @@ export class Session {
     }
     this.#port = await freePort()
     await this.cli('host', '--no-attach', '--session', this.name, '--port', String(this.#port),
-      '--token', this.token, '--cwd', this.#root, ...(yolo ? ['--yolo'] : []))
+      '--token', this.token, '--cwd', this.#root, ...(yolo ? ['--yolo'] : []),
+      ...(outbox ? ['--outbox', outbox] : []), ...(claudeArgs.length ? ['--', ...claudeArgs] : []))
   }
 
   get #log(): string {
@@ -136,7 +143,7 @@ export class Session {
     await sleep(150)
   }
 
-  async log(): Promise<Record<string, string>[]> {
+  async #entries(): Promise<Record<string, string>[]> {
     try {
       return (await readFile(this.#log, 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l))
     } catch {
@@ -144,8 +151,26 @@ export class Session {
     }
   }
 
+  // What claude was sent: submitted lines and dialog answers.
+  async log(): Promise<Record<string, string>[]> {
+    return (await this.#entries()).filter((e) => e.started === undefined)
+  }
+
+  // The argument list of every claude the server started, in order.
+  async starts(): Promise<string[]> {
+    return (await this.#entries()).flatMap((e) => (e.started === undefined ? [] : [e.started]))
+  }
+
+  async meta(): Promise<any> {
+    return JSON.parse(await readFile(join(this.#env.HOME!, '.c2c-conv', this.name, 'ringmaster.json'), 'utf8'))
+  }
+
+  get home(): string {
+    return this.#env.HOME!
+  }
+
   async submitted(): Promise<string[]> {
-    return (await this.log()).flatMap((e) => (e.submitted === undefined ? [] : [e.submitted]))
+    return (await this.#entries()).flatMap((e) => (e.submitted === undefined ? [] : [e.submitted]))
   }
 
   waitSubmitted(text: string, ms = 10_000): Promise<string[]> {

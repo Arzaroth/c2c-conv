@@ -4,7 +4,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { Bozo, Session, sleep, unavailable } from './conformance/harness.js'
+import { Bozo, Session, sleep, unavailable, type StartOptions } from './conformance/harness.js'
 
 const skip = unavailable()
 
@@ -17,7 +17,7 @@ function held(bozo: Bozo, text: string, reason: string): Promise<unknown> {
   )
 }
 
-function scenario(name: string, opts: { yolo?: boolean }, body: (s: Session) => Promise<void>): void {
+function scenario(name: string, opts: StartOptions, body: (s: Session) => Promise<void>): void {
   test(name, { skip, timeout: 60_000 }, async () => {
     const session = await Session.start(opts)
     try {
@@ -218,4 +218,55 @@ scenario('the client is served, never cached, and nothing outside it', {}, async
   await js.arrayBuffer()
   assert.equal((await fetch(s.http('/nope.js'))).status, 404)
   assert.equal((await fetch(s.http('/%2e%2e/package.json'))).status, 404)
+})
+
+scenario('the transcript reaches bozos live, and late joiners get its history', { yolo: true }, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  alice.send({ type: 'submit', text: 'first question' })
+  const user = await alice.waitFor((m) => m.type === 'transcript' && m.entry.role === 'user', { ms: 15_000 })
+  assert.equal(user.entry.text, 'first question')
+  const reply = await alice.waitFor((m) => m.type === 'transcript' && m.entry.role === 'assistant', { ms: 15_000 })
+  assert.equal(reply.entry.text, 'got: first question')
+  assert.deepEqual(reply.entry.tools, ['Read'])
+
+  const bob = await s.bozo('bob')
+  const history = await bob.waitFor((m) => m.type === 'transcript:history')
+  assert.deepEqual(history.entries.map((e: any) => e.role), ['user', 'assistant'])
+})
+
+scenario('scrollback reaches past the visible pane', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  await s.fake('spam 200')
+  await sleep(300)
+  alice.send({ type: 'scrollback', lines: 500 })
+  const back = await alice.waitFor((m) => m.type === 'scrollback')
+  assert.match(back.data, /spam line 1\b/)
+  assert.ok(back.lines > back.rows, 'more lines than the pane holds')
+  assert.ok(back.cols > 0 && back.rows > 0)
+})
+
+scenario('rotate puts everyone out and only the new link works', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  await s.ctl('rotate')
+  await alice.waitFor((m) => m.type === 'bye')
+  let fresh = s.token
+  for (let i = 0; i < 40 && fresh === s.token; i++) {
+    fresh = new URL((await s.meta()).url).searchParams.get('t')!
+    if (fresh === s.token) await sleep(50)
+  }
+  assert.notEqual(fresh, s.token, 'ringmaster.json carries the new link')
+  await assert.rejects(Bozo.open(s.url()))
+  const bob = await Bozo.connect(s.url(fresh), 'bob')
+  bob.close()
+})
+
+scenario('in through mode a message goes into a busy session', { yolo: true, outbox: 'through' }, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  await s.fake('busy')
+  alice.send({ type: 'submit', text: 'queued while busy' })
+  assert.deepEqual(await s.waitSubmitted('queued while busy'), ['queued while busy'])
 })
