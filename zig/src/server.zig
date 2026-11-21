@@ -1,0 +1,908 @@
+const std = @import("std");
+const vt = @import("ghostty-vt");
+const c = @import("c");
+
+const sys = @import("sys.zig");
+const ws = @import("ws.zig");
+const screen = @import("screen.zig");
+const keys = @import("keys.zig");
+const clock = @import("clock.zig");
+const policy = @import("policy.zig");
+const outbox = @import("outbox.zig");
+const Lane = @import("lane.zig").Lane;
+const Pty = @import("pty.zig").Pty;
+
+pub const Config = struct {
+    session: []const u8,
+    state_dir: []const u8,
+    port: u16,
+    bind: []const u8,
+    token: []const u8,
+    whiteface: []const u8,
+    mode: policy.Mode = .gallery,
+    cwd: [:0]const u8,
+    argv: []const ?[*:0]const u8,
+    cols: u16 = 200,
+    rows: u16 = 50,
+};
+
+const MAX_REQUEST = 8192;
+const MAX_BACKLOG = 16 * 1024 * 1024;
+const MAX_CONTROL = 64 * 1024;
+const STATE_EVERY_MS = 100;
+const QUIET_MS = 300;
+
+pub const PaneState = enum { dead, @"copy-mode", dialog, busy, prompt, unknown };
+
+const Conn = struct {
+    fd: c_int,
+    upgraded: bool = false,
+    request: std.ArrayList(u8) = .empty,
+    out: std.ArrayList(u8) = .empty,
+    parser: ws.Parser = .{},
+    id: [8]u8,
+    name: []u8 = &.{},
+    hoinked: bool = false,
+    whiteface: bool = false,
+    closing: bool = false,
+    dead: bool = false,
+};
+
+const Ctl = struct {
+    fd: c_int,
+    in: std.ArrayList(u8) = .empty,
+    out: std.ArrayList(u8) = .empty,
+    closing: bool = false,
+    dead: bool = false,
+};
+
+const Delivery = union(enum) {
+    idle,
+    backoff: i64,
+    typed: i64,
+    settle: struct { deadline: i64, next: i64, empties: u8 },
+};
+
+var current: *Server = undefined;
+var stop_requested = std.atomic.Value(bool).init(false);
+
+fn onSignal(_: c_int) callconv(.c) void {
+    stop_requested.store(true, .release);
+}
+
+fn writePty(_: *vt.TerminalStream.Handler, bytes: []const u8) void {
+    current.pty.write(bytes) catch {};
+}
+
+fn deviceAttributes(_: *vt.TerminalStream.Handler) vt.device_attributes.Attributes {
+    return .{};
+}
+
+fn xtversion(_: *vt.TerminalStream.Handler) []const u8 {
+    return "c2c";
+}
+
+pub const Server = struct {
+    gpa: std.mem.Allocator,
+    cfg: Config,
+    listen_fd: c_int = -1,
+    ctl_fd: c_int = -1,
+    conns: std.ArrayList(*Conn) = .empty,
+    ctls: std.ArrayList(*Ctl) = .empty,
+    pty: Pty = undefined,
+    term: vt.Terminal = undefined,
+    stream: vt.TerminalStream = undefined,
+    pane_alive: bool = true,
+    last_output: i64 = 0,
+    state: PaneState = .unknown,
+    state_dirty: bool = true,
+    state_checked: i64 = 0,
+    policy: policy.Policy,
+    outbox: outbox.Outbox,
+    lane: Lane,
+    delivery: Delivery = .idle,
+    whiteface_holder: ?*Conn = null,
+    running: bool = true,
+    buf: [64 * 1024]u8 = undefined,
+
+    pub fn run(gpa: std.mem.Allocator, io: std.Io, cfg: Config) !void {
+        var self: Server = .{
+            .gpa = gpa,
+            .cfg = cfg,
+            .policy = .init(gpa),
+            .outbox = .init(gpa),
+            .lane = .init(gpa),
+        };
+        current = &self;
+        self.policy.mode = cfg.mode;
+        self.policy.listener = .{ .ctx = &self, .call = onPolicyEvent };
+        self.outbox.listener = .{ .ctx = &self, .call = onOutboxEvent };
+        defer self.deinit();
+
+        _ = c.signal(c.SIGPIPE, c.SIG_IGN);
+        _ = c.signal(c.SIGTERM, onSignal);
+        _ = c.signal(c.SIGINT, onSignal);
+
+        self.listen_fd = try sys.listenTcp(cfg.bind, cfg.port);
+        const ctl_path = try self.path("control.sock");
+        defer gpa.free(ctl_path);
+        self.ctl_fd = try sys.listenUnix(ctl_path);
+
+        self.term = try .init(io, gpa, .{ .cols = cfg.cols, .rows = cfg.rows, .max_scrollback_bytes = 10 * 1024 * 1024 });
+        var handler = self.term.vtHandler();
+        handler.effects.write_pty = &writePty;
+        handler.effects.device_attributes = &deviceAttributes;
+        handler.effects.xtversion = &xtversion;
+        self.stream = .init(.{ .allocator = gpa, .handler = handler });
+
+        self.pty = try Pty.spawnIn(cfg.argv, cfg.cwd, cfg.cols, cfg.rows);
+        sys.setNonBlocking(self.pty.master);
+
+        try self.writeMeta();
+        std.debug.print("[ringmaster] listening on http://{s}:{d}/?t={s}\n", .{ cfg.bind, cfg.port, cfg.token });
+
+        while (self.running) {
+            if (stop_requested.load(.acquire)) break;
+            try self.tick();
+        }
+        self.shutdown();
+    }
+
+    fn deinit(self: *Server) void {
+        for (self.conns.items) |conn| self.freeConn(conn);
+        self.conns.deinit(self.gpa);
+        for (self.ctls.items) |ctl| self.freeCtl(ctl);
+        self.ctls.deinit(self.gpa);
+        self.policy.deinit();
+        self.outbox.deinit();
+        self.lane.deinit();
+    }
+
+    fn path(self: *Server, name: []const u8) ![:0]u8 {
+        return std.fmt.allocPrintSentinel(self.gpa, "{s}/{s}", .{ self.cfg.state_dir, name }, 0);
+    }
+
+    fn writeMeta(self: *Server) !void {
+        const url = try std.fmt.allocPrint(self.gpa, "http://{s}:{d}/?t={s}", .{ self.cfg.bind, self.cfg.port, self.cfg.token });
+        defer self.gpa.free(url);
+        const wf = try std.fmt.allocPrint(self.gpa, "{s}&w={s}", .{ url, self.cfg.whiteface });
+        defer self.gpa.free(wf);
+        const json = try std.json.Stringify.valueAlloc(self.gpa, .{
+            .session = self.cfg.session,
+            .pid = c.getpid(),
+            .port = self.cfg.port,
+            .bind = self.cfg.bind,
+            .url = url,
+            .whitefaceUrl = wf,
+        }, .{});
+        defer self.gpa.free(json);
+        const meta = try self.path("ringmaster.json");
+        defer self.gpa.free(meta);
+        try sys.writeFile(meta, json, 0o600);
+    }
+
+    fn shutdown(self: *Server) void {
+        for (self.conns.items) |conn| {
+            if (conn.hoinked) self.sendJson(conn, .{ .type = "bye", .text = "the session was stopped" });
+            self.sendFrame(conn, .close, "");
+            _ = sys.send(conn.fd, conn.out.items) catch {};
+        }
+        if (self.pane_alive) {
+            _ = c.kill(self.pty.pid, c.SIGHUP);
+            var status: c_int = 0;
+            var tries: usize = 0;
+            while (tries < 20 and c.waitpid(self.pty.pid, &status, c.WNOHANG) == 0) : (tries += 1) _ = c.usleep(50_000);
+            if (tries == 20) _ = c.kill(self.pty.pid, c.SIGKILL);
+        }
+        _ = c.close(self.listen_fd);
+        _ = c.close(self.ctl_fd);
+        inline for (.{ "control.sock", "ringmaster.json" }) |name| {
+            if (self.path(name)) |p| {
+                _ = c.unlink(p.ptr);
+                self.gpa.free(p);
+            } else |_| {}
+        }
+    }
+
+    fn tick(self: *Server) !void {
+        var fds: std.ArrayList(c.struct_pollfd) = .empty;
+        defer fds.deinit(self.gpa);
+        try fds.append(self.gpa, .{ .fd = self.listen_fd, .events = c.POLLIN, .revents = 0 });
+        try fds.append(self.gpa, .{ .fd = self.ctl_fd, .events = c.POLLIN, .revents = 0 });
+        try fds.append(self.gpa, .{ .fd = if (self.pane_alive) self.pty.master else -1, .events = c.POLLIN, .revents = 0 });
+        for (self.conns.items) |conn| {
+            const ev: c_short = if (conn.out.items.len > 0) c.POLLIN | c.POLLOUT else c.POLLIN;
+            try fds.append(self.gpa, .{ .fd = conn.fd, .events = ev, .revents = 0 });
+        }
+        for (self.ctls.items) |ctl| {
+            const ev: c_short = if (ctl.out.items.len > 0) c.POLLIN | c.POLLOUT else c.POLLIN;
+            try fds.append(self.gpa, .{ .fd = ctl.fd, .events = ev, .revents = 0 });
+        }
+
+        _ = c.poll(fds.items.ptr, @intCast(fds.items.len), 50);
+
+        const n_conns = self.conns.items.len;
+        for (self.conns.items, fds.items[3 .. 3 + n_conns]) |conn, pfd| {
+            if (pfd.revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) self.readConn(conn);
+            if (pfd.revents & c.POLLOUT != 0) self.flush(conn);
+        }
+        for (self.ctls.items, fds.items[3 + n_conns ..]) |ctl, pfd| {
+            if (pfd.revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) self.readCtl(ctl);
+            if (pfd.revents & c.POLLOUT != 0) self.flushCtl(ctl);
+        }
+        if (fds.items[2].revents != 0) self.readPane();
+        if (fds.items[0].revents & c.POLLIN != 0) self.acceptConns();
+        if (fds.items[1].revents & c.POLLIN != 0) self.acceptCtls();
+
+        self.checkChild();
+        self.refreshState();
+        self.deliver();
+        self.reap();
+    }
+
+    // The pane.
+
+    fn readPane(self: *Server) void {
+        while (true) {
+            const n = c.read(self.pty.master, &self.buf, self.buf.len);
+            if (n > 0) {
+                const bytes = self.buf[0..@intCast(n)];
+                self.stream.nextSlice(bytes);
+                self.last_output = clock.monoMs();
+                self.state_dirty = true;
+                for (self.conns.items) |conn| {
+                    if (conn.hoinked) self.sendFrame(conn, .binary, bytes);
+                }
+                continue;
+            }
+            if (n < 0 and sys.wouldBlock()) return;
+            self.paneDied();
+            return;
+        }
+    }
+
+    fn checkChild(self: *Server) void {
+        if (!self.pane_alive) return;
+        var status: c_int = 0;
+        if (c.waitpid(self.pty.pid, &status, c.WNOHANG) == self.pty.pid) self.paneDied();
+    }
+
+    fn paneDied(self: *Server) void {
+        if (!self.pane_alive) return;
+        self.pane_alive = false;
+        self.setState(.dead);
+    }
+
+    fn snapshot(self: *Server) ?screen.Snapshot {
+        return screen.snapshot(self.gpa, &self.term) catch null;
+    }
+
+    fn readState(self: *Server) PaneState {
+        if (!self.pane_alive) return .dead;
+        var snap = self.snapshot() orelse return .unknown;
+        defer snap.deinit();
+        return switch (snap.state()) {
+            .dialog => .dialog,
+            .busy => .busy,
+            .prompt => .prompt,
+            .unknown => .unknown,
+        };
+    }
+
+    // Null when the box is not on screen, which is not the same as empty.
+    fn readDraft(self: *Server) ?bool {
+        var snap = self.snapshot() orelse return null;
+        defer snap.deinit();
+        const draft = snap.draft() orelse return null;
+        return draft.len > 0;
+    }
+
+    fn refreshState(self: *Server) void {
+        const now = clock.monoMs();
+        if (!self.state_dirty or now - self.state_checked < STATE_EVERY_MS) return;
+        self.state_dirty = false;
+        self.state_checked = now;
+        self.setState(self.readState());
+    }
+
+    fn setState(self: *Server, next: PaneState) void {
+        if (next == self.state) return;
+        self.state = next;
+        self.broadcastJson(.{ .type = "state", .state = next });
+    }
+
+    // The outbox: the only writer of text to the pane. Wait for a prompt the
+    // pane has stopped drawing, refuse a draft, type, Enter, settle.
+
+    fn deliver(self: *Server) void {
+        const now = clock.monoMs();
+        switch (self.delivery) {
+            .idle => self.attempt(now),
+            .backoff => |until| if (now >= until) self.attempt(now),
+            .typed => |at| if (now - at >= 150) {
+                var buf: [32]u8 = undefined;
+                const enter = keys.encode(&self.term, "Enter", &buf) catch "\r";
+                self.pty.write(enter) catch return self.settleHead(.{ .fail = .@"error" });
+                self.delivery = .{ .settle = .{ .deadline = now + 5000, .next = now + 250, .empties = 0 } };
+            },
+            .settle => |*s| {
+                if (now >= s.deadline) return self.settleHead(.ok);
+                if (now < s.next) return;
+                s.next = now + 150;
+                if (self.readDraft()) |drafted| {
+                    if (!drafted) {
+                        s.empties += 1;
+                        if (s.empties >= 2) return self.settleHead(.ok);
+                        return;
+                    }
+                }
+                s.empties = 0;
+            },
+        }
+    }
+
+    fn attempt(self: *Server, now: i64) void {
+        const entry = self.outbox.next() orelse {
+            self.delivery = .idle;
+            return;
+        };
+        if (!self.pane_alive) return self.settleHead(.{ .fail = .dead });
+        const state = self.readState();
+        if (state != .prompt) return self.retry(now, switch (state) {
+            .dead => .dead,
+            .@"copy-mode" => .@"copy-mode",
+            .dialog => .dialog,
+            .busy => .busy,
+            .prompt => .prompt,
+            .unknown => .unknown,
+        });
+        if (now - self.last_output < QUIET_MS) {
+            self.delivery = .{ .backoff = now + 50 };
+            return;
+        }
+        const drafted = self.readDraft() orelse true;
+        if (drafted) return self.retry(now, .draft);
+        self.pty.write(entry.text) catch return self.settleHead(.{ .fail = .@"error" });
+        self.delivery = .{ .typed = now };
+    }
+
+    fn retry(self: *Server, now: i64, reason: outbox.HoldReason) void {
+        self.outbox.finish(.{ .retry = reason });
+        self.delivery = .{ .backoff = now + outbox.RETRY_MS };
+    }
+
+    fn settleHead(self: *Server, outcome: outbox.Outcome) void {
+        self.outbox.finish(outcome);
+        self.delivery = .idle;
+    }
+
+    fn onOutboxEvent(ctx: *anyopaque, event: outbox.Event) void {
+        const self: *Server = @ptrCast(@alignCast(ctx));
+        switch (event) {
+            .changed => self.broadcastJson(.{ .type = "outbox", .entries = self.outbox.list(), .mode = self.outbox.mode }),
+            .failed => |f| self.broadcastJson(.{ .type = "policy:held", .state = f.reason, .text = f.entry.text }),
+            .sent, .waiting => {},
+        }
+    }
+
+    fn onPolicyEvent(ctx: *anyopaque, event: policy.Event) void {
+        const self: *Server = @ptrCast(@alignCast(ctx));
+        switch (event) {
+            .queued => |p| if (self.whiteface_holder) |wf| self.sendJson(wf, .{ .type = "policy:queued", .id = p.id, .text = p.text, .bozo = p.bozo, .at = p.at }),
+            .approved => |p| self.broadcastJson(.{ .type = "policy:approved", .id = p.id, .text = p.text, .bozo = p.bozo, .at = p.at }),
+            .denied => |p| self.broadcastJson(.{ .type = "policy:denied", .id = p.id, .text = p.text, .bozo = p.bozo, .at = p.at }),
+            .sent => |s| self.broadcastJson(.{ .type = "policy:sent", .text = s.text, .bozo = s.bozo }),
+            .key => |k| self.broadcastJson(.{ .type = "policy:key", .key = k.key, .bozo = k.bozo }),
+            .mode => {
+                for (self.conns.items) |conn| {
+                    if (conn.hoinked) self.sendJson(conn, .{ .type = "policy:mode", .mode = self.policy.modeFor(&conn.id) });
+                }
+            },
+            .trust => |t| for (self.conns.items) |conn| {
+                if (conn.hoinked and std.mem.eql(u8, &conn.id, t.bozo)) self.sendJson(conn, .{ .type = "policy:mode", .mode = self.policy.modeFor(&conn.id) });
+            },
+        }
+    }
+
+    // Bozos.
+
+    fn acceptConns(self: *Server) void {
+        while (sys.accept(self.listen_fd)) |fd| {
+            const conn = self.gpa.create(Conn) catch {
+                _ = c.close(fd);
+                return;
+            };
+            conn.* = .{ .fd = fd, .id = sys.randomHex(4) };
+            self.conns.append(self.gpa, conn) catch {
+                _ = c.close(fd);
+                self.gpa.destroy(conn);
+                return;
+            };
+        }
+    }
+
+    fn readConn(self: *Server, conn: *Conn) void {
+        while (!conn.dead) {
+            const n = c.read(conn.fd, &self.buf, self.buf.len);
+            if (n == 0) return self.drop(conn);
+            if (n < 0) {
+                if (!sys.wouldBlock()) self.drop(conn);
+                return;
+            }
+            const bytes = self.buf[0..@intCast(n)];
+            if (conn.upgraded) self.feedFrames(conn, bytes) else self.feedRequest(conn, bytes);
+        }
+    }
+
+    fn feedRequest(self: *Server, conn: *Conn, bytes: []const u8) void {
+        if (conn.request.items.len + bytes.len > MAX_REQUEST) return self.refuse(conn, "431 Request Header Fields Too Large");
+        conn.request.appendSlice(self.gpa, bytes) catch return self.drop(conn);
+        const end = std.mem.indexOf(u8, conn.request.items, "\r\n\r\n") orelse return;
+        const head = conn.request.items[0..end];
+        const rest = conn.request.items[end + 4 ..];
+
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        const request_line = lines.next() orelse return self.refuse(conn, "400 Bad Request");
+        var parts = std.mem.splitScalar(u8, request_line, ' ');
+        _ = parts.next();
+        const target = parts.next() orelse return self.refuse(conn, "400 Bad Request");
+
+        var upgrade = false;
+        var key: ?[]const u8 = null;
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            const name = std.mem.trim(u8, line[0..colon], " ");
+            const value = std.mem.trim(u8, line[colon + 1 ..], " ");
+            if (std.ascii.eqlIgnoreCase(name, "upgrade") and std.ascii.eqlIgnoreCase(value, "websocket")) upgrade = true;
+            if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) key = value;
+        }
+        if (!upgrade) return self.refuse(conn, "404 Not Found");
+
+        var token_buf: [256]u8 = undefined;
+        const token = queryParam(target, "t", &token_buf) orelse "";
+        if (!sys.timingSafeEql(token, self.cfg.token)) return self.refuse(conn, "401 Unauthorized");
+        if (self.bozoCount() >= policy.MAX_BOZOS) return self.refuse(conn, "429 Too Many Requests");
+        const k = key orelse return self.refuse(conn, "400 Bad Request");
+
+        var accept_buf: [28]u8 = undefined;
+        const accept = ws.acceptKey(k, &accept_buf);
+        var resp: [160]u8 = undefined;
+        const head_out = std.fmt.bufPrint(&resp, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{accept}) catch unreachable;
+        self.queue(conn, head_out);
+        conn.upgraded = true;
+        const one: c_int = 1;
+        _ = c.setsockopt(conn.fd, c.IPPROTO_TCP, c.TCP_NODELAY, &one, @sizeOf(c_int));
+        const leftover = self.gpa.dupe(u8, rest) catch return self.drop(conn);
+        defer self.gpa.free(leftover);
+        conn.request.clearAndFree(self.gpa);
+        if (leftover.len > 0) self.feedFrames(conn, leftover);
+    }
+
+    fn bozoCount(self: *Server) usize {
+        var n: usize = 0;
+        for (self.conns.items) |conn| n += @intFromBool(conn.upgraded and !conn.dead);
+        return n;
+    }
+
+    fn refuse(self: *Server, conn: *Conn, status: []const u8) void {
+        var resp: [128]u8 = undefined;
+        const text = std.fmt.bufPrint(&resp, "HTTP/1.1 {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{status}) catch return self.drop(conn);
+        _ = sys.send(conn.fd, text) catch {};
+        self.drop(conn);
+    }
+
+    fn feedFrames(self: *Server, conn: *Conn, bytes: []const u8) void {
+        conn.parser.feed(self.gpa, bytes) catch return self.closeConn(conn);
+        while (!conn.dead and !conn.closing) {
+            const msg = conn.parser.next(self.gpa) catch return self.closeConn(conn);
+            switch (msg orelse return) {
+                .text => |text| self.onMessage(conn, text),
+                .binary => {},
+                .ping => |payload| self.sendFrame(conn, .pong, payload),
+                .pong => {},
+                .close => return self.closeConn(conn),
+            }
+        }
+    }
+
+    fn onMessage(self: *Server, conn: *Conn, text: []const u8) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, text, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const obj = parsed.value.object;
+        const kind = str(obj, "type") orelse return;
+
+        if (std.mem.eql(u8, kind, "hoink")) return self.hoink(conn, str(obj, "name"), str(obj, "whiteface"));
+        if (!conn.hoinked) return;
+
+        if (std.mem.eql(u8, kind, "submit")) {
+            const body = str(obj, "text") orelse return;
+            const result = self.policy.submit(body, conn.name, &conn.id) catch return;
+            switch (result) {
+                .ignored => {},
+                .rejected => |reason| self.sendJson(conn, .{ .type = "rejected", .reason = reason }),
+                .queued => |id| {
+                    const entry = self.policy.list()[self.policy.list().len - 1];
+                    self.sendJson(conn, .{ .type = "pending", .id = id, .text = entry.text, .bozo = entry.bozo });
+                },
+                .send => |clean| {
+                    defer self.gpa.free(clean);
+                    const added = self.outbox.add(clean, conn.name) catch null;
+                    if (added == null) {
+                        self.sendJson(conn, .{ .type = "rejected", .reason = "outbox full" });
+                    } else self.sendJson(conn, .{ .type = "accepted", .text = clean });
+                },
+            }
+        } else if (std.mem.eql(u8, kind, "key")) {
+            const name = str(obj, "key") orelse return;
+            switch (self.policy.submitKey(name, conn.name, &conn.id, conn.whiteface)) {
+                .rejected, .refused => |reason| self.sendJson(conn, .{ .type = "key:refused", .key = name, .reason = reason }),
+                .send => |k| {
+                    var buf: [64]u8 = undefined;
+                    const bytes = keys.encode(&self.term, k, &buf) catch return;
+                    self.pty.write(bytes) catch {};
+                },
+            }
+        } else if (std.mem.eql(u8, kind, "f2f")) {
+            const body = str(obj, "text") orelse return;
+            const msg = (self.lane.say(conn.name, body, false, clock.wallMs()) catch return) orelse return;
+            self.broadcastJson(.{ .type = "f2f", .msg = msg, .nonce = str(obj, "nonce") });
+        } else if (conn.whiteface) {
+            var reply: std.ArrayList(u8) = .empty;
+            defer reply.deinit(self.gpa);
+            self.control(obj, kind, &reply);
+            if (reply.items.len > 0) {
+                const framed = std.fmt.allocPrint(self.gpa, "{{\"type\":\"control\",\"reply\":{s}}}", .{reply.items}) catch return;
+                defer self.gpa.free(framed);
+                self.sendFrame(conn, .text, framed);
+            }
+        }
+    }
+
+    fn hoink(self: *Server, conn: *Conn, name: ?[]const u8, whiteface: ?[]const u8) void {
+        const wanted = std.mem.trim(u8, name orelse "", " \t\r\n");
+        const clipped = if (wanted.len == 0) "bozo" else wanted[0..@min(wanted.len, 32)];
+        const owned = self.gpa.dupe(u8, clipped) catch return;
+        self.gpa.free(conn.name);
+        conn.name = owned;
+        if (whiteface) |wf| {
+            if (sys.timingSafeEql(wf, self.cfg.whiteface) and (self.whiteface_holder == null or self.whiteface_holder == conn)) {
+                conn.whiteface = true;
+                self.whiteface_holder = conn;
+            } else self.sendJson(conn, .{ .type = "whiteface:refused", .reason = "the whiteface is taken, or the link is wrong" });
+        }
+        conn.hoinked = true;
+        self.sendJson(conn, .{
+            .type = "hoink",
+            .mode = self.policy.modeFor(&conn.id),
+            .state = self.readState(),
+            .cols = self.cfg.cols,
+            .rows = self.cfg.rows,
+            .bozoId = &conn.id,
+            .name = conn.name,
+            .whiteface = conn.whiteface,
+            .pending = if (conn.whiteface) self.policy.list() else null,
+            .outbox = self.outbox.list(),
+            .outboxMode = self.outbox.mode,
+            .f2f = self.lane.history(),
+        });
+    }
+
+    fn sendJson(self: *Server, conn: *Conn, value: anytype) void {
+        const json = std.json.Stringify.valueAlloc(self.gpa, value, .{ .emit_null_optional_fields = false }) catch return;
+        defer self.gpa.free(json);
+        self.sendFrame(conn, .text, json);
+    }
+
+    fn broadcastJson(self: *Server, value: anytype) void {
+        const json = std.json.Stringify.valueAlloc(self.gpa, value, .{ .emit_null_optional_fields = false }) catch return;
+        defer self.gpa.free(json);
+        for (self.conns.items) |conn| {
+            if (conn.hoinked) self.sendFrame(conn, .text, json);
+        }
+    }
+
+    fn sendFrame(self: *Server, conn: *Conn, opcode: ws.Opcode, payload: []const u8) void {
+        if (conn.dead or !conn.upgraded) return;
+        var hb: [10]u8 = undefined;
+        self.queue(conn, ws.header(&hb, opcode, payload.len));
+        self.queue(conn, payload);
+    }
+
+    fn queue(self: *Server, conn: *Conn, bytes: []const u8) void {
+        if (conn.dead) return;
+        if (conn.out.items.len + bytes.len > MAX_BACKLOG) return self.drop(conn);
+        conn.out.appendSlice(self.gpa, bytes) catch return self.drop(conn);
+        self.flush(conn);
+    }
+
+    fn flush(self: *Server, conn: *Conn) void {
+        if (conn.dead) return;
+        while (conn.out.items.len > 0) {
+            const n = sys.send(conn.fd, conn.out.items) catch return self.drop(conn);
+            if (n == 0) return;
+            const rest = conn.out.items.len - n;
+            std.mem.copyForwards(u8, conn.out.items[0..rest], conn.out.items[n..]);
+            conn.out.shrinkRetainingCapacity(rest);
+        }
+        if (conn.closing) self.drop(conn);
+    }
+
+    fn closeConn(self: *Server, conn: *Conn) void {
+        if (conn.closing or conn.dead) return;
+        self.sendFrame(conn, .close, "");
+        conn.closing = true;
+        self.flush(conn);
+    }
+
+    fn drop(self: *Server, conn: *Conn) void {
+        if (conn.dead) return;
+        conn.dead = true;
+        _ = c.close(conn.fd);
+        if (self.whiteface_holder == conn) self.whiteface_holder = null;
+        self.policy.forget(&conn.id);
+    }
+
+    fn freeConn(self: *Server, conn: *Conn) void {
+        if (!conn.dead) _ = c.close(conn.fd);
+        conn.request.deinit(self.gpa);
+        conn.out.deinit(self.gpa);
+        conn.parser.deinit(self.gpa);
+        self.gpa.free(conn.name);
+        self.gpa.destroy(conn);
+    }
+
+    fn reap(self: *Server) void {
+        var i: usize = 0;
+        while (i < self.conns.items.len) {
+            if (self.conns.items[i].dead) self.freeConn(self.conns.swapRemove(i)) else i += 1;
+        }
+        i = 0;
+        while (i < self.ctls.items.len) {
+            if (self.ctls.items[i].dead) self.freeCtl(self.ctls.swapRemove(i)) else i += 1;
+        }
+    }
+
+    // The control socket: one JSON request per line, one JSON reply per line.
+
+    fn acceptCtls(self: *Server) void {
+        while (sys.accept(self.ctl_fd)) |fd| {
+            const ctl = self.gpa.create(Ctl) catch {
+                _ = c.close(fd);
+                return;
+            };
+            ctl.* = .{ .fd = fd };
+            self.ctls.append(self.gpa, ctl) catch {
+                _ = c.close(fd);
+                self.gpa.destroy(ctl);
+            };
+        }
+    }
+
+    fn readCtl(self: *Server, ctl: *Ctl) void {
+        while (!ctl.dead) {
+            const n = c.read(ctl.fd, &self.buf, self.buf.len);
+            if (n == 0) return self.dropCtl(ctl);
+            if (n < 0) {
+                if (!sys.wouldBlock()) self.dropCtl(ctl);
+                return;
+            }
+            if (ctl.in.items.len + @as(usize, @intCast(n)) > MAX_CONTROL) return self.dropCtl(ctl);
+            ctl.in.appendSlice(self.gpa, self.buf[0..@intCast(n)]) catch return self.dropCtl(ctl);
+            while (std.mem.indexOfScalar(u8, ctl.in.items, '\n')) |nl| {
+                const line = self.gpa.dupe(u8, ctl.in.items[0..nl]) catch return self.dropCtl(ctl);
+                defer self.gpa.free(line);
+                const rest = ctl.in.items.len - nl - 1;
+                std.mem.copyForwards(u8, ctl.in.items[0..rest], ctl.in.items[nl + 1 ..]);
+                ctl.in.shrinkRetainingCapacity(rest);
+                self.controlLine(ctl, line);
+            }
+        }
+    }
+
+    fn controlLine(self: *Server, ctl: *Ctl, line: []const u8) void {
+        var reply: std.ArrayList(u8) = .empty;
+        defer reply.deinit(self.gpa);
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, line, .{}) catch {
+            self.replyError(&reply, "not json");
+            return self.answerCtl(ctl, reply.items);
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.replyError(&reply, "not an object");
+            return self.answerCtl(ctl, reply.items);
+        }
+        const cmd = str(parsed.value.object, "cmd") orelse "";
+        self.control(parsed.value.object, cmd, &reply);
+        self.answerCtl(ctl, reply.items);
+        if (std.mem.eql(u8, cmd, "stop")) {
+            self.flushCtl(ctl);
+            self.running = false;
+        }
+    }
+
+    fn answerCtl(self: *Server, ctl: *Ctl, reply: []const u8) void {
+        ctl.out.appendSlice(self.gpa, reply) catch return self.dropCtl(ctl);
+        ctl.out.append(self.gpa, '\n') catch return self.dropCtl(ctl);
+        self.flushCtl(ctl);
+    }
+
+    fn flushCtl(self: *Server, ctl: *Ctl) void {
+        while (!ctl.dead and ctl.out.items.len > 0) {
+            const n = sys.send(ctl.fd, ctl.out.items) catch return self.dropCtl(ctl);
+            if (n == 0) return;
+            const rest = ctl.out.items.len - n;
+            std.mem.copyForwards(u8, ctl.out.items[0..rest], ctl.out.items[n..]);
+            ctl.out.shrinkRetainingCapacity(rest);
+        }
+    }
+
+    fn dropCtl(self: *Server, ctl: *Ctl) void {
+        _ = self;
+        if (ctl.dead) return;
+        ctl.dead = true;
+        _ = c.close(ctl.fd);
+    }
+
+    fn freeCtl(self: *Server, ctl: *Ctl) void {
+        if (!ctl.dead) _ = c.close(ctl.fd);
+        ctl.in.deinit(self.gpa);
+        ctl.out.deinit(self.gpa);
+        self.gpa.destroy(ctl);
+    }
+
+    fn replyJson(self: *Server, reply: *std.ArrayList(u8), value: anytype) void {
+        const json = std.json.Stringify.valueAlloc(self.gpa, value, .{ .emit_null_optional_fields = false }) catch return;
+        defer self.gpa.free(json);
+        reply.appendSlice(self.gpa, json) catch {};
+    }
+
+    fn replyError(self: *Server, reply: *std.ArrayList(u8), message: []const u8) void {
+        self.replyJson(reply, .{ .ok = false, .@"error" = message });
+    }
+
+    // The commands both the CLI and the whiteface can send. Gate decisions are
+    // made here, never in a client.
+    fn control(self: *Server, obj: std.json.ObjectMap, cmd: []const u8, reply: *std.ArrayList(u8)) void {
+        const eql = std.mem.eql;
+        if (eql(u8, cmd, "status") or eql(u8, cmd, "who")) {
+            return self.replyJson(reply, .{ .ok = true, .session = self.cfg.session, .mode = self.policy.mode, .state = self.state, .bozos = self.bozoCount(), .pending = self.policy.list(), .outbox = self.outbox.list() });
+        }
+        if (eql(u8, cmd, "list")) return self.replyJson(reply, .{ .ok = true, .pending = self.policy.list() });
+        if (eql(u8, cmd, "outbox")) return self.replyJson(reply, .{ .ok = true, .entries = self.outbox.list(), .mode = self.outbox.mode });
+        if (eql(u8, cmd, "approve") or eql(u8, cmd, "deny")) {
+            const id = idOf(obj) orelse return self.replyError(reply, "which id?");
+            const entry = (if (eql(u8, cmd, "approve")) self.policy.approve(id) else self.policy.deny(id)) orelse
+                return self.replyError(reply, "nothing pending with that id");
+            defer self.policy.freePending(entry);
+            if (eql(u8, cmd, "approve")) _ = self.outbox.add(entry.text, entry.bozo) catch null;
+            return self.replyJson(reply, .{ .ok = true, .id = entry.id, .text = entry.text });
+        }
+        if (eql(u8, cmd, "approve-next") or eql(u8, cmd, "deny-next")) {
+            const list = self.policy.list();
+            if (list.len == 0) return self.replyError(reply, "nothing pending");
+            const id = list[0].id;
+            const entry = (if (eql(u8, cmd, "approve-next")) self.policy.approve(id) else self.policy.deny(id)).?;
+            defer self.policy.freePending(entry);
+            if (eql(u8, cmd, "approve-next")) _ = self.outbox.add(entry.text, entry.bozo) catch null;
+            return self.replyJson(reply, .{ .ok = true, .id = entry.id, .text = entry.text });
+        }
+        if (eql(u8, cmd, "approve-all") or eql(u8, cmd, "deny-all")) {
+            const approving = eql(u8, cmd, "approve-all");
+            const all = (if (approving) self.policy.approveAll() else self.policy.denyAll()) catch return self.replyError(reply, "out of memory");
+            defer {
+                for (all) |e| self.policy.freePending(e);
+                self.gpa.free(all);
+            }
+            if (approving) for (all) |e| {
+                _ = self.outbox.add(e.text, e.bozo) catch null;
+            };
+            return self.replyJson(reply, .{ .ok = true, .count = all.len });
+        }
+        if (eql(u8, cmd, "mode")) {
+            const want = str(obj, "mode") orelse return self.replyError(reply, "which mode?");
+            const next = if (eql(u8, want, "toggle"))
+                (if (self.policy.mode == .gallery) "yolo" else "gallery")
+            else
+                want;
+            const mode = self.policy.setMode(next) catch return self.replyError(reply, "unknown mode");
+            return self.replyJson(reply, .{ .ok = true, .mode = mode });
+        }
+        if (eql(u8, cmd, "trust")) {
+            const who = str(obj, "who") orelse return self.replyError(reply, "who?");
+            const mode = str(obj, "mode") orelse return self.replyError(reply, "which mode?");
+            const conn = self.findBozo(who) orelse return self.replyError(reply, "no such bozo, or the name is shared");
+            if (eql(u8, mode, "default")) {
+                _ = self.policy.untrust(&conn.id);
+                return self.replyJson(reply, .{ .ok = true });
+            }
+            _ = self.policy.trust(&conn.id, mode) catch return self.replyError(reply, "unknown mode");
+            return self.replyJson(reply, .{ .ok = true });
+        }
+        if (eql(u8, cmd, "kick")) {
+            const who = str(obj, "who") orelse return self.replyError(reply, "who?");
+            const conn = self.findBozo(who) orelse return self.replyError(reply, "no such bozo, or the name is shared");
+            self.sendJson(conn, .{ .type = "bye", .text = "the host showed you out" });
+            self.closeConn(conn);
+            return self.replyJson(reply, .{ .ok = true });
+        }
+        if (eql(u8, cmd, "say")) {
+            const body = str(obj, "text") orelse return self.replyError(reply, "say what?");
+            const msg = (self.lane.say("host", body, true, clock.wallMs()) catch null) orelse return self.replyError(reply, "nothing to say");
+            self.broadcastJson(.{ .type = "f2f", .msg = msg });
+            return self.replyJson(reply, .{ .ok = true });
+        }
+        if (eql(u8, cmd, "cancel") or eql(u8, cmd, "bump")) {
+            const id = idOf(obj) orelse return self.replyError(reply, "which id?");
+            if (eql(u8, cmd, "cancel")) {
+                const e = self.outbox.cancel(id) catch |err| return self.replyError(reply, if (err == error.Sending) "already going in" else "nothing in the outbox with that id");
+                self.outbox.release(e);
+            } else self.outbox.bump(id) catch |err| return self.replyError(reply, if (err == error.Sending) "already going in" else "nothing in the outbox with that id");
+            return self.replyJson(reply, .{ .ok = true });
+        }
+        if (eql(u8, cmd, "cancel-all")) return self.replyJson(reply, .{ .ok = true, .count = self.outbox.cancelAll() });
+        if (eql(u8, cmd, "stop")) return self.replyJson(reply, .{ .ok = true });
+        self.replyError(reply, "unknown command");
+    }
+
+    fn findBozo(self: *Server, who: []const u8) ?*Conn {
+        var found: ?*Conn = null;
+        for (self.conns.items) |conn| {
+            if (!conn.hoinked or conn.dead) continue;
+            if (std.mem.eql(u8, &conn.id, who)) return conn;
+            if (std.mem.eql(u8, conn.name, who)) {
+                if (found != null) return null;
+                found = conn;
+            }
+        }
+        return found;
+    }
+};
+
+fn str(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn idOf(obj: std.json.ObjectMap) ?u32 {
+    const v = obj.get("id") orelse return null;
+    return switch (v) {
+        .integer => |i| if (i > 0 and i <= std.math.maxInt(u32)) @intCast(i) else null,
+        .string => |s| std.fmt.parseInt(u32, std.mem.trimStart(u8, s, "#"), 10) catch null,
+        else => null,
+    };
+}
+
+fn queryParam(target: []const u8, name: []const u8, out: []u8) ?[]const u8 {
+    const q = std.mem.indexOfScalar(u8, target, '?') orelse return null;
+    var pairs = std.mem.splitScalar(u8, target[q + 1 ..], '&');
+    while (pairs.next()) |pair| {
+        const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+        if (!std.mem.eql(u8, pair[0..eq], name)) continue;
+        return percentDecode(pair[eq + 1 ..], out);
+    }
+    return null;
+}
+
+fn percentDecode(in: []const u8, out: []u8) ?[]const u8 {
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < in.len) : (n += 1) {
+        if (n >= out.len) return null;
+        if (in[i] == '%' and i + 2 < in.len + 0 and i + 2 <= in.len - 1) {
+            out[n] = std.fmt.parseInt(u8, in[i + 1 .. i + 3], 16) catch return null;
+            i += 3;
+        } else {
+            out[n] = if (in[i] == '+') ' ' else in[i];
+            i += 1;
+        }
+    }
+    return out[0..n];
+}
+
+test "the token is read out of the query, percent-decoded" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("a b/c", queryParam("/?x=1&t=a%20b%2Fc", "t", &buf).?);
+    try std.testing.expect(queryParam("/?x=1", "t", &buf) == null);
+    try std.testing.expect(queryParam("/", "t", &buf) == null);
+}

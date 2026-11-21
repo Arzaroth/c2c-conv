@@ -8,6 +8,7 @@ test {
     _ = @import("ws.zig");
     _ = @import("sys.zig");
     _ = @import("lane.zig");
+    _ = @import("server.zig");
 }
 
 pub fn main(init: std.process.Init) !void {
