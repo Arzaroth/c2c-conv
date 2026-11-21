@@ -37,6 +37,32 @@ the test is declared, before the async `before()` hook can clear the flag, so a
 machine without tmux fails those tests rather than skipping them. CI installs
 tmux explicitly for that reason ([../operations.md](../operations.md#ci)).
 
+## The conformance suite
+
+`test/conformance.test.ts` is the server's contract seen from outside: it
+imports nothing from the implementation and drives a session through the CLI
+(`host --no-attach`, `ctl`, `stop`), the websocket and the state dir. It runs in
+the normal suite against the TS server, and `C2C_SERVER=<binary> mise run
+conformance` runs the same scenarios against another server, which is how the
+Zig port ([../decisions.md](../decisions.md#0016-a-zig-server-on-libghostty-vt-replaces-node-and-tmux))
+proves each layer it replaces.
+
+- **A fake claude** (`test/conformance/fake-claude.ts`) is put first on PATH. It
+  draws the input box on the bottom rows, as Claude Code does, plus a dialog,
+  a busy footer, a dim suggestion or a draft on command from a control file,
+  and logs every line submitted to it. Tests assert on that log, so "reached
+  claude exactly once, unspliced" is checked where it matters.
+- **Its own tmux server.** Each session gets a fresh `TMUX_TMPDIR`: a session
+  created on an already-running `-L c2c` server inherits that server's PATH and
+  would start the real claude.
+- **Short paths.** Everything lives under `/tmp/c2c-*`, because unix socket
+  paths are capped near 108 bytes and the per-user TMPDIR is long.
+- **Waiting is read off the outbox.** A held message carries its reason on its
+  `outbox` entry; `policy:held` is only sent when a delivery fails. The TS
+  server's drain mode waits up to 15s for a prompt before naming a dialog.
+- **The skip works.** `unavailable()` checks tmux synchronously when the tests
+  are declared, unlike the integration test's guard below.
+
 ## Sources
 
-- `test/*.test.ts`, `package.json` (`test`), `.github/workflows/ci.yml`
+- `test/*.test.ts`, `test/conformance/`, `package.json` (`test`), `mise.toml` (`conformance`), `.github/workflows/ci.yml`
