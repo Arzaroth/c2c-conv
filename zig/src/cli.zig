@@ -377,9 +377,126 @@ pub fn ctl(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("no session \"{s}\" is running\n", .{o.session});
         std.process.exit(1);
     };
-    try sys.writeAll(1, reply);
-    try sys.writeAll(1, "\n");
-    if (std.mem.indexOf(u8, reply, "\"ok\":false") != null) std.process.exit(1);
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, reply, .{}) catch {
+        try sys.writeAll(1, reply);
+        return;
+    };
+    const ok = parsed == .object and (parsed.object.get("ok") orelse std.json.Value{ .bool = false }) == .bool and parsed.object.get("ok").?.bool;
+    var out: std.ArrayList(u8) = .empty;
+    if (!ok) {
+        const err = if (parsed == .object) (if (parsed.object.get("error")) |e| (if (e == .string) e.string else "refused") else "refused") else "refused";
+        std.debug.print("{s}\n", .{err});
+        std.process.exit(1);
+    }
+    if (std.mem.eql(u8, sub, "status")) {
+        try printStatus(arena, &out, parsed.object);
+    } else if (std.mem.eql(u8, sub, "who")) {
+        try printWho(arena, &out, parsed.object);
+    } else if (std.mem.eql(u8, sub, "rotate")) {
+        try out.appendSlice(arena, "the old links are dead, and everyone who held one was put out.\n\n");
+        try sys.writeAll(1, out.items);
+        out.clearRetainingCapacity();
+        try printLinks(arena, dir, o.session, "has new links", false);
+    } else {
+        try out.print(arena, "{f}\n", .{std.json.fmt(parsed, .{ .whitespace = .indent_2 })});
+    }
+    try sys.writeAll(1, out.items);
+}
+
+fn field(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const v = obj.get(key) orelse return "";
+    return switch (v) {
+        .string => |s| s,
+        else => "",
+    };
+}
+
+fn flag(obj: std.json.ObjectMap, key: []const u8) bool {
+    const v = obj.get(key) orelse return false;
+    return v == .bool and v.bool;
+}
+
+// One bozo as the host reads them, with the id: two bozos called "bozo" is
+// the default, and the id is what kick and trust take.
+fn bozoLine(arena: std.mem.Allocator, out: *std.ArrayList(u8), b: std.json.ObjectMap) !void {
+    const name = field(b, "name");
+    try out.print(arena, "  {s}  {s}", .{ field(b, "id"), name });
+    if (name.len < 16) try out.appendNTimes(arena, ' ', 16 - name.len);
+    try out.print(arena, "{s}{s}", .{ field(b, "mode"), if (flag(b, "trusted")) " (trusted)" else "" });
+    if (flag(b, "whiteface")) try out.appendSlice(arena, "  whiteface");
+    try out.print(arena, "  {s}  via {s}\n", .{ if (flag(b, "idle")) "idle" else "here", field(b, "via") });
+}
+
+fn printWho(arena: std.mem.Allocator, out: *std.ArrayList(u8), reply: std.json.ObjectMap) !void {
+    try out.print(arena, "the room is {s} by default\n", .{field(reply, "mode")});
+    const bozos = reply.get("bozos") orelse return;
+    if (bozos != .array or bozos.array.items.len == 0) return out.appendSlice(arena, "nobody is in the circus\n");
+    for (bozos.array.items) |b| if (b == .object) try bozoLine(arena, out, b.object);
+}
+
+fn printStatus(arena: std.mem.Allocator, out: *std.ArrayList(u8), reply: std.json.ObjectMap) !void {
+    try out.print(arena, "session  {s}\nmode     {s}\nurl      {s}\n", .{ field(reply, "session"), field(reply, "mode"), field(reply, "url") });
+    if (field(reply, "tunnel").len > 0) try out.print(arena, "tunnel   {s}\n", .{field(reply, "tunnel")});
+    if (reply.get("bigtop")) |b| if (b == .object) {
+        try out.print(arena, "bigtop   {s}  {s}\n", .{ if (flag(b.object, "connected")) "connected" else "disconnected", field(b.object, "url") });
+    };
+    const bozos = reply.get("bozos");
+    if (bozos != null and bozos.? == .array and bozos.?.array.items.len > 0) {
+        try out.appendSlice(arena, "bozos:\n");
+        for (bozos.?.array.items) |b| if (b == .object) try bozoLine(arena, out, b.object);
+    } else try out.appendSlice(arena, "bozos    none\n");
+    const pending = reply.get("pending");
+    if (pending != null and pending.? == .array and pending.?.array.items.len > 0) {
+        try out.appendSlice(arena, "pending:\n");
+        for (pending.?.array.items) |e| if (e == .object) {
+            try out.print(arena, "  #{d}  {s}: {s}\n", .{ (e.object.get("id") orelse std.json.Value{ .integer = 0 }).integer, field(e.object, "bozo"), field(e.object, "text") });
+        };
+    } else try out.appendSlice(arena, "pending  none\n");
+    const queue = reply.get("outbox");
+    const mode = field(reply, "outboxMode");
+    if (queue != null and queue.? == .array and queue.?.array.items.len > 0) {
+        try out.print(arena, "outbox   {s}\n", .{mode});
+        for (queue.?.array.items) |e| if (e == .object) {
+            const sending = std.mem.eql(u8, field(e.object, "state"), "sending");
+            const reason = field(e.object, "reason");
+            try out.print(arena, "  o{d}  {s}: {s}  (", .{ (e.object.get("id") orelse std.json.Value{ .integer = 0 }).integer, field(e.object, "bozo"), field(e.object, "text") });
+            if (sending) try out.appendSlice(arena, "going in") else if (reason.len > 0) try out.print(arena, "waiting: {s}", .{reason}) else try out.appendSlice(arena, "waiting");
+            try out.appendSlice(arena, ")\n");
+        };
+    } else try out.print(arena, "outbox   empty ({s})\n", .{mode});
+}
+
+// The host's way into the f2f lane.
+pub fn say(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const o = try parse(arena, args);
+    const text = try std.mem.join(arena, " ", o.rest.items);
+    if (std.mem.trim(u8, text, " ").len == 0) {
+        std.debug.print("usage: c2c say <text>\n", .{});
+        std.process.exit(1);
+    }
+    const dir = try stateDir(arena, init.environ_map, o.session);
+    const json = try std.json.Stringify.valueAlloc(arena, .{ .cmd = "say", .text = text }, .{});
+    const reply = try request(arena, dir, json) orelse {
+        std.debug.print("no session \"{s}\" is running\n", .{o.session});
+        std.process.exit(1);
+    };
+    if (std.mem.indexOf(u8, reply, "\"ok\":true") == null) {
+        std.debug.print("{s}\n", .{reply});
+        std.process.exit(1);
+    }
+    try sys.writeAll(1, "said\n");
+}
+
+pub fn invite(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const o = try parse(arena, args);
+    const dir = try stateDir(arena, init.environ_map, o.session);
+    if (readMeta(arena, dir) == null) {
+        std.debug.print("no ringmaster running for session \"{s}\"\n", .{o.session});
+        std.process.exit(1);
+    }
+    try printLinks(arena, dir, o.session, "is live", false);
 }
 
 fn controlRequest(arena: std.mem.Allocator, sub: []const u8, args: []const []const u8) !?[]const u8 {
