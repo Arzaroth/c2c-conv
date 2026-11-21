@@ -1,68 +1,78 @@
 # Testing
 
-`node:test`, written in TypeScript under `test/` and run compiled:
-`pnpm test` builds, then `node --test dist/test/*.test.js`. There is no coverage
-floor.
+Two layers: Zig unit tests beside the code, and a black-box conformance suite
+that drives the built binary from outside. `mise run test` runs both, after
+`mise run build` ([../operations.md](../operations.md#build)). There is no
+coverage floor.
 
-## Pure logic
+## Unit tests
 
-Most of the suite, because that is what unit tests can reach:
+`test` blocks at the bottom of each file in `zig/src/`, gathered by the `test`
+block in `zig/src/main.zig` and run with `zig build test`. They cover what pure
+logic can reach:
 
-| Suite | Covers |
+| File | Covers |
 |---|---|
-| `policy.test.ts` | modes, aliases, trust and its precedence, text and key gates, caps |
-| `outbox.test.ts` | ordering, retry with reasons, cancel, bump, failure |
-| `screen.test.ts` | `classifyScreen`, `readPromptBox`, ghost suggestions |
-| `ws.test.ts` | framing, fragments, the frame cap |
-| `bigtop.test.ts` | room rules, envelopes, `resolvePublic`, limits |
-| `local.test.ts` | the URL the local transport hands out, the token check, token rotation |
-| `whiteface.test.ts` | claims, one holder, reclaim, the command set |
-| `transcript.test.ts` | `toEntry` and the records it keeps or drops |
-| `zavatta.test.ts` | `stripAnsi`, what wakes a wait, wait timeouts and dropped connections |
-| `f2f.test.ts`, `tunnel.test.ts`, `version.test.ts`, `root.test.ts` | the rest |
+| `screen.zig` | `classify`, `readPromptBox`, the dim suggestion, the NBSP cursor, echoes above the box, the mirror replayed into a second terminal, scrollback |
+| `keys.zig` | encodings under cursor-key application mode and the kitty protocol, every allowed key encodes |
+| `policy.zig` | the gallery and yolo, trust and its precedence, text and key gates, control characters stripped, caps in UTF-16 units, restore |
+| `outbox.zig` | ordering, retry with reasons, a held head staying cancellable and quiet, cancel and bump around the head going in, failure, the cap |
+| `ws.zig` | the accept key, framing in pieces, fragments with a ping between, masking both ways, the frame cap |
+| `lane.zig`, `ledger.zig`, `snapshot.zig`, `transcript.zig` | the lane's caps and restore, ledger rows filtered and capped, a snapshot round trip (and an old one without `claude`), transcript records kept or dropped and the project slug |
+| `bigtop.zig`, `uplink.zig`, `tunnel.zig`, `zavatta.zig`, `server.zig` | room names and tokens, bigtop URLs, the cloudflared banner, agent-facing text and links, the query token |
 
-## The real-tmux integration test
-
-Every bug that cost real time lived in the tmux integration, not in pure logic:
-text injected into copy mode wedging the queue, bozo text read as a tmux key,
-bindings pointing at the wrong session. `test/tmux.integration.test.ts` drives a
-real tmux server running a plain shell and pins those failures. Each guard was
-checked by reintroducing its bug and confirming the test goes red; one did not,
-and was rewritten until it did. The literal-send test only bites when the payload
-is exactly a key name like `C-u`, because tmux sends anything else literally
-anyway.
-
-It needs `tmux` on PATH. Its `available` guard does not work: `skip` is read when
-the test is declared, before the async `before()` hook can clear the flag, so a
-machine without tmux fails those tests rather than skipping them. CI installs
-tmux explicitly for that reason ([../operations.md](../operations.md#ci)).
+The screen fixtures build a real `vt.Terminal` and feed it rows, so a state
+test reads cells the way the server does.
 
 ## The conformance suite
 
 `test/conformance.test.ts` is the server's contract seen from outside: it
 imports nothing from the implementation and drives a session through the CLI
-(`host --no-attach`, `ctl`, `stop`), the websocket and the state dir. It runs in
-the normal suite against the TS server, and `C2C_SERVER=<binary> mise run
-conformance` runs the same scenarios against another server, which is how the
-Zig port ([../decisions.md](../decisions.md#0016-a-zig-server-on-libghostty-vt-replaces-node-and-tmux))
-proves each layer it replaces.
+(`host`, `ctl`, `say`, `restart`, `stop`, `log`, `zavatta`), the websocket and
+the state dir. Its 37 scenarios cover the gate, the dialog and draft guards, literal
+text, the lane, the frame cap, the roster, the client's cache headers, the
+transcript, scrollback, rotate, through mode, the ledger, restart and crash
+recovery, the bigtop, the tunnel, zavatta and its channel push, the host's CLI,
+approving into a full outbox, and claude starting as a session of its own.
+It was written against the TS server and was green against both servers before
+the TS one was deleted; that is how the port
+([../decisions.md](../decisions.md#0016-a-zig-server-on-libghostty-vt-replaces-node-and-tmux))
+proved each layer it replaced.
 
+- **The binary under test** is `zig/zig-out/bin/c2c`, or `C2C_SERVER`;
+  `C2C_BIGTOP` points the bigtop scenarios at another binary, defaulting to the
+  server's. With no binary every scenario skips, saying to build first.
 - **A fake claude** (`test/conformance/fake-claude.ts`) is put first on PATH. It
   draws the input box on the bottom rows, as Claude Code does, plus a dialog,
   a busy footer, a dim suggestion or a draft on command from a control file,
   and logs every line submitted to it. Tests assert on that log, so "reached
   claude exactly once, unspliced" is checked where it matters.
-- **Its own tmux server.** Each session gets a fresh `TMUX_TMPDIR`: a session
-  created on an already-running `-L c2c` server inherits that server's PATH and
-  would start the real claude.
+- **A fake cloudflared** announces a `trycloudflare.com` URL named after its
+  pid, so the tunnel scenarios can tell a handed-over tunnel from a new one.
+- **A parent session's environment.** The harness sets the markers a Claude
+  Code session leaves (`CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, ...), as if c2c
+  were run from inside one, and the fake claude records which reached it.
+- **A fresh `HOME`** per session, so the state dir, the ledger and claude's
+  session descriptors never touch the real ones.
+- **A dotted cwd.** claude is hosted from `work.tree/`, so the transcript's
+  project slug must turn the dot into a dash as Claude Code does
+  ([../features/history.md](../features/history.md)); a worktree checkout once
+  had no history for want of it.
 - **Short paths.** Everything lives under `/tmp/c2c-*`, because unix socket
   paths are capped near 108 bytes and the per-user TMPDIR is long.
 - **Waiting is read off the outbox.** A held message carries its reason on its
-  `outbox` entry; `policy:held` is only sent when a delivery fails. The TS
-  server's drain mode waits up to 15s for a prompt before naming a dialog.
-- **The skip works.** `unavailable()` checks tmux synchronously when the tests
-  are declared, unlike the integration test's guard below.
+  `outbox` entry; `policy:held` is only sent when a delivery fails.
+
+## Gone
+
+The real-tmux integration test and the TS unit suites went with the TS server.
+The incidents they pinned that still apply are conformance scenarios now (text
+typed literally, a message waiting out a dialog, never typing over a draft);
+the tmux-only ones (copy mode, bindings, `#` expansion) have nothing left to
+break.
 
 ## Sources
 
-- `test/*.test.ts`, `test/conformance/`, `package.json` (`test`), `mise.toml` (`conformance`), `.github/workflows/ci.yml`
+- `zig/src/*.zig` (the `test` blocks), `zig/build.zig` (`test` step)
+- `test/conformance.test.ts`, `test/conformance/harness.ts`, `test/conformance/fake-claude.ts`
+- `mise.toml` (`test`), `package.json` (`test`), `.github/workflows/ci.yml`

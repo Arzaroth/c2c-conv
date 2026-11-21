@@ -6,70 +6,105 @@ injection guard) sits above it. Transports run side by side, and a bozo on one i
 indistinguishable from a bozo on another apart from the roster's `via` column.
 
 ```
-  ringmaster
-    +-- LocalTransport   http + ws on a bound address        (always on)
-    +-- BigtopTransport  outbound ws uplink to a rendezvous  (--bigtop)
+  ringmaster (one poll loop)
+    +-- the listener   http + ws on a bound address           (always on)
+    +-- the uplink     outbound ws to a rendezvous, via a     (--bigtop)
+                       pump thread and a socketpair
 ```
 
-Both implement `Transport` (`types/protocol.d.ts`): `start`, `stop`,
-`broadcastBinary`, `broadcastJson`, and `bozo` events carrying a `Channel`.
+There are no transport objects: every bozo is a `Conn` in `zig/src/server.zig`,
+`via = local` with its own socket or `via = bigtop` with no socket at all, its
+frames wrapped in uplink envelopes by `sendFrame`. Pane bytes cross an uplink
+once, not once per bozo, and `broadcastJson` sends one `to: "*"` envelope.
 
 ## Loopback plus ssh
 
-The default. `LocalTransport` binds `127.0.0.1:7331`, serves `dist/web` over
-http with `no-cache` (a bozo holding a cached client against an updated
-ringmaster looks like a broken feature), and accepts a websocket upgrade whose
-`t=` matches the token in constant time. Past `MAX_BOZOS` it answers 429.
-Nothing is reachable until the bozo forwards a port:
-`ssh -N -L 7331:127.0.0.1:7331 you@your-machine`. `c2c host` and `c2c invite`
-print that command with the hostname filled in.
+The default. The listener binds `127.0.0.1:7331` (IPv4 only: `--bind` takes an
+address, not a name, and `c2c host` refuses anything else before it forks, as
+it does a port already in use), serves the embedded client to a GET or HEAD with
+`no-cache` (a bozo holding a cached client against an updated ringmaster looks
+like a broken feature), and accepts a websocket upgrade whose `t=` matches the
+token in constant time. Past `MAX_BOZOS` it answers 429. Nothing is reachable
+until the bozo forwards a port: `ssh -N -L 7331:127.0.0.1:7331 you@your-machine`,
+which the invite prints filled in with `$USER` and the hostname
+([../features/hosting.md](../features/hosting.md)).
 
-Static paths are normalized and stripped of leading `../`. The bigtop does
-containment instead (`resolvePublic`); unifying the two is open in `TODO.md`.
+Only names the embedded table holds can be served (`zig/src/web.zig`), so there
+is no filesystem path to contain; anything else is 404, and a binary built
+before `dist/web` existed answers with how to build it. The bigtop serves from
+the same table.
 
 ## Bind wider
 
-`--bind 0.0.0.0` (LAN) or a tailnet address. `c2c invite` detects a tailscale
-address (`tailscale ip -4`) and offers it. Binding off loopback prints a warning:
-from then on the URL token is the only thing between the network and the
-session.
+`--bind 0.0.0.0` (LAN) or a tailnet address. From then on the URL token is the
+only thing between the network and the session, and `c2c host` warns so. On
+`0.0.0.0` the invite lists each non-loopback IPv4 address, labelling the one
+`tailscale ip -4` reports; on loopback with tailscale up it suggests
+`--bind <tailnet address>`.
 
 ## A cloudflared tunnel
 
-`--tunnel` runs `cloudflared` (`src/tunnel.ts`), which dials out and hands back
-a public `trycloudflare.com` URL. The ringmaster still binds loopback.
+`--tunnel` runs `cloudflared tunnel --no-autoupdate --url http://127.0.0.1:<port>`
+(`zig/src/tunnel.zig`), which dials out and hands back a public
+`trycloudflare.com` URL. The ringmaster still binds loopback.
 
-It is spawned detached, logging to `cloudflared.log` in the state dir, and the
-URL is read back from that file. That is so `c2c restart` can hand it on: a
-quick tunnel's URL cannot be asked for twice, and the next ringmaster `adopt`s
-the recorded pid once `ps` shows it is still a cloudflared forwarding to the
-same port (pid reuse after a crash is real). A stop kills it; only a handover
-`release`s it. A ringmaster that dies without stopping leaves it running, and
-pointing at a dead port; `c2c stop` kills it from the snapshot
-([../features/restart.md](../features/restart.md)). The binary is
-resolved from `$C2C_CLOUDFLARED`, then `node_modules/.bin/`, then
+It is forked into its own session, logging to `cloudflared.log` in the state
+dir, and the loop scans that file every 200ms for the URL (30s before it gives
+up and says so in `ringmaster.log`), then rewrites `ringmaster.json`.
+`c2c host` waits up to 30s for it before printing the links. Detached so
+`c2c restart` can hand it on: a quick tunnel's URL cannot be asked for twice,
+and the next ringmaster `adopt`s the recorded pid once `/proc/<pid>/cmdline`
+shows it is still a cloudflared tunnel to the same port (pid reuse after a crash
+is real), then watches it every 2s. A stop kills it; only a handover leaves it.
+A ringmaster that dies without stopping leaves it running, pointing at a dead
+port; `c2c stop` kills it from the snapshot
+([../features/restart.md](../features/restart.md)). The binary is resolved from
+`$C2C_CLOUDFLARED`, then `node_modules/.bin/` under `--cwd`, then
 `~/.cloudflared/bin/`, then PATH (why no dependency:
 [../decisions.md](../decisions.md#0006-a-bigtop-rather-than-webrtc)).
 
-Verified against a real tunnel (cloudflared 2026.8.2): a bozo connected over
-`wss://`, its message reached the session, the stream came back, and the tunnel
-process died with the session. That also settled that the websocket upgrade
-survives a real HTTP-aware reverse proxy, which the earlier TCP-piping TLS test
-never exercised.
+Verified against a real tunnel with the TS server (cloudflared 2026.8.2): a
+bozo connected over `wss://`, its message reached the session, the stream came
+back, and the tunnel died with the session. That also settled that the
+websocket upgrade survives a real HTTP-aware reverse proxy. The Zig tunnel path
+is covered by the conformance suite with a fake cloudflared.
 
 ## The bigtop
 
 For when neither side can reach the other: both dial **out** to a bigtop
-(`bigtop/server.ts`, run with `c2c bigtop` or `node dist/bigtop/server.js`).
+(`c2c bigtop`, `zig/src/bigtop.zig`, the same binary).
 
 ```sh
 c2c host --bigtop wss://bigtop.example.com --room standup [--token <secret>]
 ```
 
 The bozo opens `https://bigtop.example.com/r/standup?t=<token>`; the bigtop
-serves the same `dist/web` client, so nothing is installed on either side. The
+serves the same embedded client, so nothing is installed on either side. The
 room defaults to the session name. A fresh `c2c host` mints a new token, so the
-link changes on every restart unless `--token` pins it.
+link changes on every host unless `--token` pins it; `c2c restart` keeps it.
+
+### The uplink
+
+`zig/src/uplink.zig`. Name resolution, TCP and TLS are blocking in std, and
+the loop must never wait on a remote host, so `uplink.spawn` opens a
+`socketpair` and a detached pump thread that connects and relays plain bytes
+between the bigtop and its end; the loop speaks websocket over the other end as
+if it were a plain socket. Either side closing ends the relay.
+
+- **TLS** for `wss://` is std's client with the system CA bundle, verification
+  on. Two halves on two threads (the same split std's HTTP client relies on):
+  upward writes and flushes both the TLS writer and the stream writer under it,
+  or the bytes sit in a buffer; downward reads with `peekGreedy`, whatever has
+  been decrypted so far, because a websocket frame is often a few bytes and
+  must not wait for the next record.
+- **Reconnect** with backoff from 500ms to 15s, reset once a handshake
+  succeeds. When the uplink closes, every bigtop bozo goes with it; their
+  browsers reconnect.
+- **Failures** are logged in `ringmaster.log`: the pump's `cannot reach
+  host:port: <error>` and the handshake's `refused: <status line>`.
+- The forked server builds its own `std.Io.Threaded` in `cli.launch`: the
+  parent's I/O pool does not survive `fork`, and the first name resolution
+  waited for its workers forever.
 
 ### Uplink protocol
 
@@ -88,24 +123,25 @@ there is exactly one client.
 | bigtop -> host | `{"from":"<gid>","event":"join"}` / `"leave"` | a bozo arrived / left |
 | bigtop -> host | `{"from":"<gid>","event":"message","payload":{...}}` | a bozo said something |
 
-(`UplinkFrame`, `DownlinkFrame` in `types/protocol.d.ts`.)
+(`UplinkFrame`, `DownlinkFrame` in `types/protocol.d.ts`.) A `gid` is the
+8-character id the bigtop gave the bozo, which the ringmaster uses as its
+connection id. The ringmaster's own pane broadcast goes as binary only while at
+least one bigtop bozo has hoinked.
 
 ### Room rules
 
 - The first host to present a room name claims it and fixes its token; a second
-  host is refused, so a room cannot be stolen or used to probe for the secret.
-- Bozos are refused when the room has no live host, the token does not match
-  (constant time), or the room holds `MAX_BOZOS` (30, imported from
-  `src/policy.ts`).
+  host is refused (409, or 401 on a wrong token), so a room cannot be stolen or
+  used to probe for the secret.
+- Bozos are refused when the room has no live host (404), the token does not
+  match (401, constant time), or the room holds `MAX_BOZOS` (429).
 - Host gone: bozos are told `host disconnected` and dropped, and the room is
-  deleted. The uplink reconnects with exponential backoff from 500ms to 15s and
-  reclaims the name.
-- Every connection is pinged every 15s and dropped on a missed pong. Without it a
+  deleted. The uplink reconnects and reclaims the name.
+- Every websocket is pinged every 15s and dropped on a missed pong. Without it a
   half-open host connection kept a room claimed forever with the dead host's
   token, and every later host got a 401. Found in exactly that state.
-- When the uplink cannot connect, node reports a bare `TypeError`, so
-  `BigtopTransport` probes `/healthz` once per outage and logs what it finds
-  (`ECONNREFUSED`, `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`, `ENOTFOUND`).
+- Bozo text reaches the host only as JSON that parsed; the ringmaster checks
+  every field.
 
 ### Reserved rooms
 
@@ -146,20 +182,24 @@ as above.
 
 | | |
 |---|---|
-| rooms | 64 ad hoc (claiming one costs a stranger nothing); reserved rooms are the operator's and uncapped |
+| rooms | 64 (claiming one costs a stranger nothing; 503 past it) |
 | bozos per room | 30 |
-| room name | 64 chars, `[\w.-]` only |
-| token | 8 to 256 chars (`c2c host` refuses a short `--token` for the same reason) |
+| room name | 64 chars, `[A-Za-z0-9_.-]` only |
+| token | 8 to 256 chars |
+| request headers | 8KB |
+| send backlog per connection | 16MB |
 
-Static files resolve against the web root and are rejected unless the resolved
-path is still inside it (`resolvePublic`). The bigtop sees every pane byte in
-cleartext: run it on a machine you control, behind TLS. Deployment:
+`GET /healthz` answers `{"ok":true,"rooms":N}`; `/r/<room>` serves the client's
+`index.html`. The bigtop sees every pane byte in cleartext: run it on a machine
+you control, behind TLS. Deployment:
 [../operations.md](../operations.md#deploying-a-bigtop).
 
 ## Sources
 
-- `src/transport/local.ts`, `src/transport/bigtop.ts`, `bigtop/server.ts` (`loadRooms`, `Room`)
-- `src/tunnel.ts` (`resolveCloudflared`, `parseTunnelUrl`, `adopt`, `release`, `isTunnelFor`)
-- `src/cli.ts` (`printInvite`, `tailscaleAddress`, `reachableAddresses`)
-- `types/protocol.d.ts` (`Transport`, `Channel`, `UplinkFrame`, `DownlinkFrame`)
-- `test/local.test.ts`, `test/bigtop.test.ts`, `test/tunnel.test.ts`
+- `zig/src/server.zig` (`acceptConns`, `feedRequest`, `serve`, `sendFrame`,
+  `broadcastJson`, `connectUplink`, `readUplink`, `downlink`, `uplinkClosed`,
+  `startTunnel`, `pollTunnel`, `links`)
+- `zig/src/uplink.zig`, `zig/src/bigtop.zig`, `zig/src/tunnel.zig`, `zig/src/web.zig`, `zig/src/sys.zig` (`listenTcp`)
+- `zig/src/cli.zig` (`launch`, `printLinks`, `bigtop`)
+- `types/protocol.d.ts` (`UplinkFrame`, `DownlinkFrame`)
+- `deploy/README.md`, `test/conformance.test.ts`
