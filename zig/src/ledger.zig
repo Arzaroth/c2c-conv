@@ -38,6 +38,10 @@ pub const Ledger = struct {
     cap: i64 = MAX_LEDGER_ROWS,
 
     pub fn open(path: [:0]const u8) ?Ledger {
+        // Created 0600 before SQLite opens it, rather than under the umask:
+        // it holds every line the clowns said to each other.
+        const fd = c.open(path.ptr, c.O_WRONLY | c.O_CREAT | c.O_CLOEXEC, @as(c_uint, 0o600));
+        if (fd >= 0) _ = c.close(fd);
         var db: ?*c.sqlite3 = null;
         if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE, null) != c.SQLITE_OK) {
             if (db) |d| _ = c.sqlite3_close(d);
