@@ -926,7 +926,9 @@ pub const Server = struct {
                 .float => |f| if (f >= 1) @intFromFloat(@min(f, HISTORY_LIMIT)) else DEFAULT_SCROLLBACK,
                 else => DEFAULT_SCROLLBACK,
             } else DEFAULT_SCROLLBACK;
-            const data = screen.scrollback(self.gpa, &self.term, asked) catch return;
+            // asked is the lines above the screen, as capture-pane -S counted
+            // them; the screen comes with them.
+            const data = screen.scrollback(self.gpa, &self.term, asked + self.cfg.rows) catch return;
             defer self.gpa.free(data);
             self.sendJson(conn, .{ .type = "scrollback", .data = data, .cols = self.cfg.cols, .rows = self.cfg.rows, .lines = std.mem.count(u8, data, "\n") + 1 });
         } else if (isWhitefaceCommand(kind)) {

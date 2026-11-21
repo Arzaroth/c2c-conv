@@ -76,6 +76,29 @@ fn plainScreen(gpa: std.mem.Allocator, vt_text: []const u8) ![]u8 {
 }
 
 const Turn = struct { role: []const u8, text: []const u8, tools: []const []const u8 = &.{} };
+
+// A short value the server sends over and over (a mode, a pane state), kept in
+// place rather than copied each time.
+const Word = struct {
+    buf: [40]u8 = undefined,
+    len: u8 = 0,
+
+    fn of(text: []const u8) Word {
+        var w: Word = .{};
+        w.set(text);
+        return w;
+    }
+
+    fn set(self: *Word, text: []const u8) void {
+        const n = @min(text.len, self.buf.len);
+        @memcpy(self.buf[0..n], text[0..n]);
+        self.len = @intCast(n);
+    }
+
+    fn get(self: *const Word) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
 const Line = struct { from: []const u8, text: []const u8, host: bool };
 const Bozo = struct { name: []const u8, mode: []const u8, whiteface: bool, idle: bool };
 
@@ -172,20 +195,22 @@ pub const Zavatta = struct {
     retry_ms: i64 = RETRY_MIN_MS,
     next_try: i64 = 0,
 
-    // What the link knows, kept in one arena per field that is replaced whole.
-    arena: std.heap.ArenaAllocator,
+    // What the link knows. Everything is either replaced in place, freed when
+    // it leaves a capped list, or in the roster's arena, reset per roster: an
+    // agent can stay joined for days.
     connected: bool = false,
-    mode: []const u8 = "gallery",
-    room_mode: []const u8 = "gallery",
-    pane: []const u8 = "unknown",
+    mode: Word = .of("gallery"),
+    room_mode: Word = .of("gallery"),
+    pane: Word = .of("unknown"),
+    name: Word = .{},
     outbox_len: usize = 0,
-    outbox_mode: []const u8 = "drain",
+    outbox_mode: Word = .of("drain"),
     pending: std.ArrayList(u32) = .empty,
     lane: std.ArrayList(Line) = .empty,
     history: std.ArrayList(Turn) = .empty,
+    roster_arena: std.heap.ArenaAllocator,
     circus: []Bozo = &.{},
-    screen: []const u8 = "",
-    bozo_id: []const u8 = "",
+    screen: []u8 = &.{},
 
     stdin_buf: std.ArrayList(u8) = .empty,
     parked: std.ArrayList(Parked) = .empty,
@@ -204,9 +229,9 @@ pub const Zavatta = struct {
             .opts = opts,
             .target = try uplink.parseUrl(ws_url.url),
             .path = ws_url.path,
-            .arena = .init(gpa),
+            .roster_arena = .init(gpa),
         };
-        defer self.arena.deinit();
+        defer self.roster_arena.deinit();
         defer gpa.free(self.path);
         _ = c.signal(c.SIGPIPE, c.SIG_IGN);
         sys.setNonBlocking(0);
@@ -220,13 +245,9 @@ pub const Zavatta = struct {
             }
             try self.tick(false);
         }
-        std.debug.print("[c2c] hoinked in as {s}, mode is {s}\n", .{ opts.name, self.mode });
+        std.debug.print("[c2c] hoinked in as {s}, mode is {s}\n", .{ self.name.get(), self.mode.get() });
         while (!self.ended) try self.tick(true);
         std.debug.print("[c2c] the session ended\n", .{});
-    }
-
-    fn a(self: *Zavatta) std.mem.Allocator {
-        return self.arena.allocator();
     }
 
     fn tick(self: *Zavatta, serve: bool) !void {
@@ -348,15 +369,14 @@ pub const Zavatta = struct {
         const obj = parsed.value.object;
         const kind = str(obj, "type") orelse return;
         const eql = std.mem.eql;
-        const al = self.a();
 
         if (eql(u8, kind, "hoink")) {
-            self.mode = al.dupe(u8, str(obj, "mode") orelse "gallery") catch return;
-            self.pane = al.dupe(u8, str(obj, "state") orelse "unknown") catch return;
-            self.bozo_id = al.dupe(u8, str(obj, "bozoId") orelse "") catch return;
+            self.mode.set(str(obj, "mode") orelse "gallery");
+            self.pane.set(str(obj, "state") orelse "unknown");
+            self.name.set(str(obj, "name") orelse self.opts.name);
             self.outbox_len = arrayLen(obj, "outbox");
-            self.outbox_mode = al.dupe(u8, str(obj, "outboxMode") orelse "drain") catch return;
-            self.lane.clearRetainingCapacity();
+            self.outbox_mode.set(str(obj, "outboxMode") orelse "drain");
+            self.clearLane();
             if (obj.get("f2f")) |v| if (v == .array) for (v.array.items) |m| self.addLine(m);
             self.connected = true;
             if (self.joined) std.debug.print("[c2c] back in the session\n", .{});
@@ -366,11 +386,11 @@ pub const Zavatta = struct {
             self.ended = true;
         } else if (eql(u8, kind, "outbox")) {
             self.outbox_len = arrayLen(obj, "entries");
-            self.outbox_mode = al.dupe(u8, str(obj, "mode") orelse "drain") catch return;
+            self.outbox_mode.set(str(obj, "mode") orelse "drain");
         } else if (eql(u8, kind, "f2f")) {
             if (obj.get("msg")) |m| {
                 self.addLine(m);
-                if (m == .object and !std.mem.eql(u8, str(m.object, "from") orelse "", self.opts.name)) {
+                if (m == .object and !std.mem.eql(u8, str(m.object, "from") orelse "", self.name.get())) {
                     const line = self.lane.items[self.lane.items.len - 1];
                     self.queuePush("lane", line.from, line.text);
                 }
@@ -385,9 +405,12 @@ pub const Zavatta = struct {
                 };
             };
         } else if (eql(u8, kind, "policy:mode")) {
-            self.mode = al.dupe(u8, str(obj, "mode") orelse self.mode) catch return;
+            if (str(obj, "mode")) |m| self.mode.set(m);
         } else if (eql(u8, kind, "roster")) {
-            self.room_mode = al.dupe(u8, str(obj, "mode") orelse "gallery") catch return;
+            self.room_mode.set(str(obj, "mode") orelse "gallery");
+            _ = self.roster_arena.reset(.retain_capacity);
+            const al = self.roster_arena.allocator();
+            self.circus = &.{};
             var list: std.ArrayList(Bozo) = .empty;
             if (obj.get("bozos")) |v| if (v == .array) for (v.array.items) |b| {
                 if (b != .object) continue;
@@ -399,14 +422,18 @@ pub const Zavatta = struct {
                 }) catch {};
             };
             self.circus = list.items;
+        } else if (eql(u8, kind, "named")) {
+            if (str(obj, "name")) |n| self.name.set(n);
         } else if (eql(u8, kind, "state")) {
-            const before = self.pane;
-            self.pane = al.dupe(u8, str(obj, "state") orelse "unknown") catch return;
-            if (eql(u8, self.pane, "dialog") and !eql(u8, before, "dialog")) self.queuePush("dialog", "", "The session is asking a question. c2c_screen shows it, c2c_press answers it.");
+            const was_dialog = eql(u8, self.pane.get(), "dialog");
+            self.pane.set(str(obj, "state") orelse "unknown");
+            if (eql(u8, self.pane.get(), "dialog") and !was_dialog) self.queuePush("dialog", "", "The session is asking a question. c2c_screen shows it, c2c_press answers it.");
         } else if (eql(u8, kind, "screen")) {
-            self.screen = plainScreen(al, str(obj, "data") orelse "") catch return;
+            const fresh = plainScreen(self.gpa, str(obj, "data") orelse "") catch return;
+            self.gpa.free(self.screen);
+            self.screen = fresh;
         } else if (eql(u8, kind, "transcript:history")) {
-            self.history.clearRetainingCapacity();
+            self.clearHistory();
             if (obj.get("entries")) |v| if (v == .array) for (v.array.items) |e| self.addTurn(e);
         } else if (eql(u8, kind, "transcript")) {
             if (obj.get("entry")) |e| {
@@ -420,28 +447,59 @@ pub const Zavatta = struct {
 
     fn addLine(self: *Zavatta, m: std.json.Value) void {
         if (m != .object) return;
-        const al = self.a();
-        self.lane.append(self.gpa, .{
-            .from = al.dupe(u8, str(m.object, "from") orelse "") catch return,
-            .text = al.dupe(u8, str(m.object, "text") orelse "") catch return,
-            .host = boolOf(m.object, "host"),
-        }) catch {};
-        if (self.lane.items.len > 200) _ = self.lane.orderedRemove(0);
+        const from = self.gpa.dupe(u8, str(m.object, "from") orelse "") catch return;
+        const text = self.gpa.dupe(u8, str(m.object, "text") orelse "") catch {
+            self.gpa.free(from);
+            return;
+        };
+        self.lane.append(self.gpa, .{ .from = from, .text = text, .host = boolOf(m.object, "host") }) catch {
+            self.freeLine(.{ .from = from, .text = text, .host = false });
+            return;
+        };
+        if (self.lane.items.len > 200) self.freeLine(self.lane.orderedRemove(0));
+    }
+
+    fn freeLine(self: *Zavatta, line: Line) void {
+        self.gpa.free(line.from);
+        self.gpa.free(line.text);
+    }
+
+    fn clearLane(self: *Zavatta) void {
+        for (self.lane.items) |line| self.freeLine(line);
+        self.lane.clearRetainingCapacity();
     }
 
     fn addTurn(self: *Zavatta, e: std.json.Value) void {
         if (e != .object) return;
-        const al = self.a();
         var tools: std.ArrayList([]const u8) = .empty;
         if (e.object.get("tools")) |v| if (v == .array) for (v.array.items) |t| {
-            if (t == .string) tools.append(al, al.dupe(u8, t.string) catch continue) catch {};
+            if (t != .string) continue;
+            const name = self.gpa.dupe(u8, t.string) catch continue;
+            tools.append(self.gpa, name) catch self.gpa.free(name);
         };
-        self.history.append(self.gpa, .{
-            .role = al.dupe(u8, str(e.object, "role") orelse "user") catch return,
-            .text = al.dupe(u8, str(e.object, "text") orelse "") catch return,
-            .tools = tools.items,
-        }) catch {};
-        if (self.history.items.len > 500) _ = self.history.orderedRemove(0);
+        const role: []const u8 = if (std.mem.eql(u8, str(e.object, "role") orelse "", "assistant")) "assistant" else "user";
+        const text = self.gpa.dupe(u8, str(e.object, "text") orelse "") catch {
+            for (tools.items) |t| self.gpa.free(t);
+            tools.deinit(self.gpa);
+            return;
+        };
+        const owned_tools = tools.toOwnedSlice(self.gpa) catch &.{};
+        self.history.append(self.gpa, .{ .role = role, .text = text, .tools = owned_tools }) catch {
+            self.freeTurn(.{ .role = role, .text = text, .tools = owned_tools });
+            return;
+        };
+        if (self.history.items.len > 500) self.freeTurn(self.history.orderedRemove(0));
+    }
+
+    fn freeTurn(self: *Zavatta, turn: Turn) void {
+        self.gpa.free(turn.text);
+        for (turn.tools) |t| self.gpa.free(t);
+        self.gpa.free(turn.tools);
+    }
+
+    fn clearHistory(self: *Zavatta) void {
+        for (self.history.items) |turn| self.freeTurn(turn);
+        self.history.clearRetainingCapacity();
     }
 
     // Channel push: the agent hears about the lane, claude's replies and
@@ -664,12 +722,12 @@ pub const Zavatta = struct {
     fn status(self: *Zavatta) ![]u8 {
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(self.gpa);
-        const gallery = std.mem.eql(u8, self.mode, "gallery");
-        try out.print(self.gpa, "connected: {}\nmode: {s}{s}", .{ self.connected, self.mode, if (gallery) " (your messages wait for the host)" else " (your messages go straight in)" });
-        if (!std.mem.eql(u8, self.mode, self.room_mode)) try out.print(self.gpa, ", the room default is {s}", .{self.room_mode});
-        try out.print(self.gpa, "\nsession: {s}\nyours held by the host: {d}\noutbox: ", .{ self.pane, self.pending.items.len });
+        const gallery = std.mem.eql(u8, self.mode.get(), "gallery");
+        try out.print(self.gpa, "connected: {}\nmode: {s}{s}", .{ self.connected, self.mode.get(), if (gallery) " (your messages wait for the host)" else " (your messages go straight in)" });
+        if (!std.mem.eql(u8, self.mode.get(), self.room_mode.get())) try out.print(self.gpa, ", the room default is {s}", .{self.room_mode.get()});
+        try out.print(self.gpa, "\nsession: {s}\nyours held by the host: {d}\noutbox: ", .{ self.pane.get(), self.pending.items.len });
         if (self.outbox_len == 0) try out.appendSlice(self.gpa, "empty") else try out.print(self.gpa, "{d} message{s} waiting to go in", .{ self.outbox_len, if (self.outbox_len == 1) "" else "s" });
-        try out.print(self.gpa, " ({s})\nturns known: {d}\nin the circus:", .{ self.outbox_mode, self.history.items.len });
+        try out.print(self.gpa, " ({s})\nturns known: {d}\nin the circus:", .{ self.outbox_mode.get(), self.history.items.len });
         if (self.circus.len == 0) try out.appendSlice(self.gpa, "\n  (nobody)");
         for (self.circus) |b| {
             try out.print(self.gpa, "\n  {s} ({s}", .{ b.name, b.mode });
@@ -685,8 +743,8 @@ pub const Zavatta = struct {
     fn wakes(self: *Zavatta, what: WaitFor, kind: ?[]const u8, obj: ?std.json.ObjectMap) ?WaitFor {
         const any = what == .anything;
         const eql = std.mem.eql;
-        if ((any or what == .idle) and eql(u8, self.pane, "prompt") and self.outbox_len == 0 and self.pending.items.len == 0) return .idle;
-        if ((any or what == .dialog) and eql(u8, self.pane, "dialog")) return .dialog;
+        if ((any or what == .idle) and eql(u8, self.pane.get(), "prompt") and self.outbox_len == 0 and self.pending.items.len == 0) return .idle;
+        if ((any or what == .dialog) and eql(u8, self.pane.get(), "dialog")) return .dialog;
         const k = kind orelse return null;
         if ((any or what == .reply) and eql(u8, k, "transcript")) {
             if (obj.?.get("entry")) |e| if (e == .object and eql(u8, str(e.object, "role") orelse "", "assistant")) return .reply;
@@ -717,7 +775,7 @@ pub const Zavatta = struct {
                 },
                 .submit => {
                     if (eql(u8, kind, "accepted")) {
-                        answer = self.gpa.dupe(u8, if (eql(u8, self.outbox_mode, "through")) "Sent. If the session is mid-turn, claude queues it there." else "In the outbox. It goes into the session as soon as it is free, and nothing goes in ahead of it.") catch null;
+                        answer = self.gpa.dupe(u8, if (eql(u8, self.outbox_mode.get(), "through")) "Sent. If the session is mid-turn, claude queues it there." else "In the outbox. It goes into the session as soon as it is free, and nothing goes in ahead of it.") catch null;
                     } else if (eql(u8, kind, "pending")) {
                         const id: i64 = if (obj.get("id")) |v| (if (v == .integer) v.integer else 0) else 0;
                         answer = std.fmt.allocPrint(self.gpa, "Queued as #{d}. It reaches the session when the host releases it.", .{id}) catch null;
@@ -777,7 +835,7 @@ pub const Zavatta = struct {
                     if (self.pending.items.len > 0 or self.outbox_len > 0) {
                         held = std.fmt.bufPrint(&held_buf, " ({d} of yours waiting on the host, {d} in the outbox)", .{ self.pending.items.len, self.outbox_len }) catch "";
                     }
-                    self.textResult(p.id, std.fmt.bufPrint(&buf, "Nothing happened in {d}s. The session is {s}{s}.", .{ p.seconds, self.pane, held }) catch "Nothing happened.");
+                    self.textResult(p.id, std.fmt.bufPrint(&buf, "Nothing happened in {d}s. The session is {s}{s}.", .{ p.seconds, self.pane.get(), held }) catch "Nothing happened.");
                 },
                 .press => {
                     var buf: [64]u8 = undefined;
@@ -852,6 +910,9 @@ pub fn toWebsocket(gpa: std.mem.Allocator, link: []const u8) !struct { url: []u8
     while (pairs.next()) |pair| if (std.mem.startsWith(u8, pair, "t=")) {
         token = pair[2..];
     };
+    if (std.mem.endsWith(u8, path_part, "/bozo")) {
+        return .{ .url = url, .path = try std.fmt.allocPrint(gpa, "{s}?{s}", .{ path_part, query }) };
+    }
     if (std.mem.indexOf(u8, path_part, "/r/")) |r| {
         const prefix = path_part[0..r];
         const room = path_part[r + 3 ..];
@@ -882,6 +943,13 @@ test "history pages back from the latest and says where older turns start" {
     const first = try historyPage(testing.allocator, &turns, null, 1);
     defer testing.allocator.free(first);
     try testing.expectEqualStrings("(nothing before turn 1: 3 turns in all)", first);
+}
+
+test "a raw bigtop bozo URL keeps its room" {
+    const raw = try toWebsocket(testing.allocator, "wss://big.example.org/bozo?room=team&t=xyz");
+    defer testing.allocator.free(raw.url);
+    defer testing.allocator.free(raw.path);
+    try testing.expectEqualStrings("/bozo?room=team&t=xyz", raw.path);
 }
 
 test "a browser link becomes the websocket a client dials" {
