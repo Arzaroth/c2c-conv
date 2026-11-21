@@ -1,6 +1,7 @@
 [tools]
 node = "24"
 pnpm = "11"
+zig = "0.17.1"
 
 [tasks.deps]
 description = "Install the dev dependencies (pnpm)"

@@ -1,0 +1,13 @@
+.{
+    .name = .c2c,
+    .version = "0.0.1",
+    .dependencies = .{
+        .ghostty = .{
+            .url = "git+https://github.com/ghostty-org/ghostty?ref=vt-1.0.1#108cacb17ed8990840cd14abfce43d8ed8503ca1",
+            .hash = "ghostty-1.4.1-dev-5UdBC4lkpgUYGLDYGJQcJoa9zOGZNB3qVMgMoS9CUH5O",
+        },
+    },
+    .minimum_zig_version = "0.17.1",
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+    .fingerprint = 0x8c1bc8f829576381,
+}
