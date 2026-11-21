@@ -8,6 +8,7 @@ const keys = @import("keys.zig");
 test {
     _ = screen;
     _ = keys;
+    _ = @import("policy.zig");
 }
 
 var pane: Pty = undefined;
