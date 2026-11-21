@@ -173,8 +173,7 @@ pub const Tail = struct {
             self.session_id = try self.gpa.dupe(u8, session_id);
             self.cwd = try self.gpa.dupe(u8, cwd);
         }
-        const slug = try a.dupe(u8, self.cwd.?);
-        std.mem.replaceScalar(u8, slug, '/', '-');
+        const slug = try projectSlug(a, self.cwd.?);
         const path = try std.fmt.allocPrintSentinel(a, "{s}/.claude/projects/{s}/{s}.jsonl", .{ self.home, slug, self.session_id.? }, 0);
         const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
         if (fd < 0) return error.NoTranscript;
@@ -182,6 +181,18 @@ pub const Tail = struct {
         std.debug.print("[transcript] {s}\n", .{path});
     }
 };
+
+// Claude Code names a project's directory after its cwd with everything but
+// letters, digits and dashes turned into dashes: a worktree under
+// repo.worktrees/ is repo-worktrees-..., and replacing only the slashes never
+// found its transcript.
+pub fn projectSlug(a: std.mem.Allocator, cwd: []const u8) ![]u8 {
+    const slug = try a.dupe(u8, cwd);
+    for (slug) |*ch| {
+        if (!std.ascii.isAlphanumeric(ch.*) and ch.* != '-') ch.* = '-';
+    }
+    return slug;
+}
 
 fn readSmall(a: std.mem.Allocator, path: [:0]const u8) ![]u8 {
     const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
@@ -215,6 +226,12 @@ test "user and assistant turns are kept, tool calls reduced to names" {
     )).?;
     try testing.expectEqualStrings("one\n\ntwo", asst.text);
     try testing.expectEqualStrings("Bash", asst.tools.?[0]);
+}
+
+test "the project directory is named as Claude Code names it" {
+    const slug = try projectSlug(testing.allocator, "/home/u/repo.worktrees/feat/x_y");
+    defer testing.allocator.free(slug);
+    try testing.expectEqualStrings("-home-u-repo-worktrees-feat-x-y", slug);
 }
 
 test "meta, sidechains and tool results are not turns" {
