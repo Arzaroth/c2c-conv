@@ -35,6 +35,9 @@ pub fn build(b: *std.Build) void {
         mod.addImport("ghostty-vt", dep.module("ghostty-vt"));
     }
 
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", packageVersion(b));
+    mod.addOptions("build_options", options);
     mod.addImport("web", webModule(b, b.option([]const u8, "web", "The built client to embed, relative to zig/") orelse "../dist/web"));
 
     const exe = b.addExecutable(.{ .name = "c2c", .root_module = mod });
@@ -69,4 +72,15 @@ fn webModule(b: *std.Build, dir: []const u8) *std.Build.Module {
     } else |_| {}
     index.appendSlice(b.allocator, "};\n") catch @panic("OOM");
     return b.createModule(.{ .root_source_file = files.add("web.zig", index.items) });
+}
+
+// One version for the whole checkout: package.json's, which the release
+// process bumps.
+fn packageVersion(b: *std.Build) []const u8 {
+    const io = b.graph.io;
+    const dir = b.root.openDir(io, "..", .{}) catch return "0.0.0";
+    defer dir.close(io);
+    const raw = dir.readFileAlloc(io, "package.json", b.allocator, .limited(1 << 20)) catch return "0.0.0";
+    const parsed = std.json.parseFromSliceLeaky(struct { version: []const u8 }, b.allocator, raw, .{ .ignore_unknown_fields = true }) catch return "0.0.0";
+    return parsed.version;
 }

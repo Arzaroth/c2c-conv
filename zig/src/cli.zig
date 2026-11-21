@@ -20,6 +20,9 @@ const Options = struct {
     bigtop: ?[]const u8 = null,
     room: ?[]const u8 = null,
     tunnel: bool = false,
+    url: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    push: bool = true,
     rest: std.ArrayList([]const u8) = .empty,
     passthrough: std.ArrayList([]const u8) = .empty,
 };
@@ -59,6 +62,14 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
         } else if (eql(u8, a, "--bigtop") or eql(u8, a, "--broker")) {
             i += 1;
             o.bigtop = args[i];
+        } else if (eql(u8, a, "--url")) {
+            i += 1;
+            o.url = args[i];
+        } else if (eql(u8, a, "--name")) {
+            i += 1;
+            o.name = args[i];
+        } else if (eql(u8, a, "--no-push")) {
+            o.push = false;
         } else if (eql(u8, a, "--tunnel")) {
             o.tunnel = true;
         } else if (eql(u8, a, "--room")) {
@@ -441,4 +452,20 @@ pub fn bigtop(init: std.process.Init, args: []const [:0]const u8) !void {
         }
     }
     try @import("bigtop.zig").Bigtop.run(init.gpa, bind, port);
+}
+
+// Joins the running session as an agent, over MCP on stdio. stdout is the MCP
+// transport, so everything chatty goes to stderr.
+pub fn zavatta(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const o = try parse(arena, args);
+    const url = o.url orelse blk: {
+        const dir = try stateDir(arena, init.environ_map, o.session);
+        const meta = readMeta(arena, dir) orelse {
+            std.debug.print("no ringmaster running for session \"{s}\" - start one with c2c host\n", .{o.session});
+            std.process.exit(1);
+        };
+        break :blk meta.url;
+    };
+    try @import("zavatta.zig").Zavatta.run(init.gpa, init.io, .{ .url = url, .name = o.name orelse "zavatta", .push = o.push });
 }
