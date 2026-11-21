@@ -92,6 +92,29 @@ pub fn mirror(gpa: std.mem.Allocator, t: *vt.Terminal) !Mirror {
     return .{ .data = try out.toOwnedSlice(), .x = cursor.x, .y = @intCast(cursor.y) };
 }
 
+// The pane plus what scrolled off it, the last `wanted` lines, as VT.
+pub fn scrollback(gpa: std.mem.Allocator, t: *vt.Terminal, wanted: usize) ![]u8 {
+    var formatter: vt.formatter.ScreenFormatter = .init(t.screens.active, .{ .emit = .vt, .trim = true });
+    formatter.extra = .none;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try formatter.format(&out.writer);
+    const all = std.mem.trimEnd(u8, out.writer.buffered(), "\r\n");
+    var start = all.len;
+    var lines: usize = 0;
+    while (start > 0 and lines < wanted) {
+        start -= 1;
+        if (all[start] == '\n') {
+            lines += 1;
+            if (lines == wanted) {
+                start += 1;
+                break;
+            }
+        }
+    }
+    return gpa.dupe(u8, all[start..]);
+}
+
 fn startsWithAfterSpace(line: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), prefix);
 }
@@ -171,6 +194,24 @@ test "the mirror reproduces the visible screen, colours included" {
     for (snap_a.typed, snap_b.typed) |a, b| try testing.expectEqualStrings(a, b);
     try testing.expectEqual(@as(u16, 11), m.x);
     try testing.expectEqual(@as(u16, 5), m.y);
+}
+
+test "scrollback reaches what scrolled off, and no further than asked" {
+    var t: vt.Terminal = try .init(testing.io, testing.allocator, .{ .cols = 40, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    for (1..51) |i| {
+        var line: [32]u8 = undefined;
+        stream.nextSlice(try std.fmt.bufPrint(&line, "line {d}\r\n", .{i}));
+    }
+    const all = try scrollback(testing.allocator, &t, 1000);
+    defer testing.allocator.free(all);
+    try testing.expect(std.mem.indexOf(u8, all, "line 1\n") != null or std.mem.startsWith(u8, all, "line 1"));
+    const some = try scrollback(testing.allocator, &t, 3);
+    defer testing.allocator.free(some);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, some, "\n"));
+    try testing.expect(std.mem.indexOf(u8, some, "line 1\n") == null);
 }
 
 const testing = std.testing;
