@@ -41,6 +41,11 @@ description = "Run the whole suite"
 depends = ["build"]
 run = 'node --test "{{config_root}}/dist/test/*.test.js"'
 
+[tasks.conformance]
+description = "The server contract suite; C2C_SERVER=<binary> runs it against another server"
+depends = ["build"]
+run = 'node --test "{{config_root}}/dist/test/conformance.test.js"'
+
 [tasks.host]
 description = "Share a session here, over a cloudflared tunnel"
 depends = ["build"]
