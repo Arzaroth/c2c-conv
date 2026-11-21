@@ -470,3 +470,25 @@ scenario('a channel push tells the agent about the lane without being asked', {}
   assert.match(push.params.content, /bob said in the f2f lane \(not to the session\): heads up, do not deploy/)
   assert.match(push.params.meta.kind, /lane/)
 })
+
+scenario('the host reads the session in words, and speaks in the lane', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  alice.send({ type: 'submit', text: 'look at this' })
+  await alice.waitFor((m) => m.type === 'pending')
+
+  const status = await s.ctl('status')
+  assert.match(status, new RegExp(`session  ${s.name}`))
+  assert.match(status, /mode     gallery/)
+  assert.match(status, /bozos:\n  [0-9a-f]{8}  alice\s+gallery  here  via local/)
+  assert.match(status, /pending:\n  #1  alice: look at this/)
+  assert.match(status, /outbox   empty \(drain\)/)
+  assert.match(await s.ctl('who'), /the room is gallery by default\n  [0-9a-f]{8}  alice/)
+
+  assert.match(await s.cli('say', 'from the host', '--session', s.name), /said/)
+  const line = await alice.waitFor((m) => m.type === 'f2f')
+  assert.equal(line.msg.text, 'from the host')
+  assert.equal(line.msg.host, true)
+
+  assert.ok((await s.cli('invite', '--session', s.name)).includes(s.token), 'invite prints the link')
+})
