@@ -21,7 +21,7 @@ pub fn build(b: *std.Build) void {
         mod.addImport("ghostty-vt", dep.module("ghostty-vt"));
     }
 
-    const exe = b.addExecutable(.{ .name = "c2c-pane", .root_module = mod });
+    const exe = b.addExecutable(.{ .name = "c2c", .root_module = mod });
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);
