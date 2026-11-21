@@ -33,6 +33,18 @@ pub fn header(buf: *[10]u8, opcode: Opcode, len: usize) []const u8 {
     return buf[0..10];
 }
 
+// A client frame, masked as RFC 6455 requires of every client.
+pub fn appendClientFrame(gpa: std.mem.Allocator, out: *std.ArrayList(u8), opcode: Opcode, payload: []const u8, mask: [4]u8) !void {
+    var hb: [10]u8 = undefined;
+    const h = header(&hb, opcode, payload.len);
+    const start = out.items.len;
+    try out.appendSlice(gpa, h);
+    out.items[start + 1] |= 0x80;
+    try out.appendSlice(gpa, &mask);
+    try out.ensureUnusedCapacity(gpa, payload.len);
+    for (payload, 0..) |byte, i| out.appendAssumeCapacity(byte ^ mask[i & 3]);
+}
+
 pub const Message = union(enum) {
     text: []const u8,
     binary: []const u8,
@@ -43,8 +55,11 @@ pub const Message = union(enum) {
 
 pub const Error = error{ TooBig, Unmasked, OutOfMemory };
 
-// Reassembles client frames. A returned slice lives until the next call.
+// Reassembles frames. A server reads masked client frames; a client (the
+// bigtop uplink) reads unmasked server frames. A returned slice lives until
+// the next call.
 pub const Parser = struct {
+    from_client: bool = true,
     buf: std.ArrayList(u8) = .empty,
     message: std.ArrayList(u8) = .empty,
     kind: ?Opcode = null,
@@ -67,7 +82,8 @@ pub const Parser = struct {
             if (b.len < 2) return null;
             const fin = b[0] & 0x80 != 0;
             const opcode: Opcode = @enumFromInt(@as(u4, @truncate(b[0])));
-            if (b[1] & 0x80 == 0) return error.Unmasked;
+            const masked = b[1] & 0x80 != 0;
+            if (masked != self.from_client) return error.Unmasked;
             var len: u64 = b[1] & 0x7f;
             var off: usize = 2;
             if (len == 126) {
@@ -81,11 +97,14 @@ pub const Parser = struct {
             }
             if (len > MAX_MESSAGE) return error.TooBig;
             const n: usize = @intCast(len);
-            if (b.len < off + 4 + n) return null;
-            const mask = b[off..][0..4].*;
-            off += 4;
-            const payload = b[off .. off + n];
-            for (payload, 0..) |*byte, i| byte.* ^= mask[i & 3];
+            const mask_len: usize = if (masked) 4 else 0;
+            if (b.len < off + mask_len + n) return null;
+            const payload = b[off + mask_len .. off + mask_len + n];
+            if (masked) {
+                const mask = b[off..][0..4].*;
+                for (payload, 0..) |*byte, i| byte.* ^= mask[i & 3];
+            }
+            off += mask_len;
 
             switch (opcode) {
                 .close => return .close,
@@ -181,6 +200,26 @@ test "an unmasked frame or an oversized one ends the connection" {
     _ = &big;
     try q.feed(testing.allocator, &big);
     try testing.expectError(error.TooBig, q.next(testing.allocator));
+}
+
+test "a client reads unmasked server frames, and its own frames are masked" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try appendClientFrame(testing.allocator, &out, .text, "up", .{ 9, 8, 7, 6 });
+    try testing.expect(out.items[1] & 0x80 != 0);
+    var server: Parser = .{};
+    defer server.deinit(testing.allocator);
+    try server.feed(testing.allocator, out.items);
+    try testing.expectEqualStrings("up", (try server.next(testing.allocator)).?.text);
+
+    var hb: [10]u8 = undefined;
+    var client: Parser = .{ .from_client = false };
+    defer client.deinit(testing.allocator);
+    try client.feed(testing.allocator, header(&hb, .text, 4));
+    try client.feed(testing.allocator, "down");
+    try testing.expectEqualStrings("down", (try client.next(testing.allocator)).?.text);
+    try client.feed(testing.allocator, out.items);
+    try testing.expectError(error.Unmasked, client.next(testing.allocator));
 }
 
 test "server headers pick the right length encoding" {
