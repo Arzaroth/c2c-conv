@@ -105,6 +105,11 @@ export class Session {
       FAKE_CLAUDE_LOG: this.#log,
       FAKE_CLAUDE_CTL: this.#ctl,
       C2C_CLOUDFLARED: join(bin, 'cloudflared'),
+      // As if c2c were run from inside a Claude Code session, which leaves these.
+      CLAUDECODE: '1',
+      CLAUDE_CODE_CHILD_SESSION: '1',
+      CLAUDE_CODE_SESSION_ID: 'parent-session',
+      CLAUDE_CODE_ENTRYPOINT: 'cli',
     }
     this.#port = await freePort()
     const via: string[] = []
@@ -196,6 +201,11 @@ export class Session {
   // The argument list of every claude the server started, in order.
   async starts(): Promise<string[]> {
     return (await this.#entries()).flatMap((e) => (e.started === undefined ? [] : [e.started]))
+  }
+
+  // The parent-session markers each claude found in its environment.
+  async markers(): Promise<string[]> {
+    return (await this.#entries()).flatMap((e) => (e.started === undefined ? [] : [e.markers ?? '']))
   }
 
   async meta(): Promise<any> {

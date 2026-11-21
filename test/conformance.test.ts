@@ -492,3 +492,9 @@ scenario('the host reads the session in words, and speaks in the lane', {}, asyn
   assert.ok(invite.includes(s.token), 'invite prints the link')
   assert.ok(invite.includes(await s.whitefaceToken()), 'and the whiteface one, since there is no attach')
 })
+
+scenario('claude is a session of its own, not a child of whoever ran c2c', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  assert.deepEqual(await s.markers(), [''], 'no Claude Code parent-session marker reached claude')
+})

@@ -122,7 +122,8 @@ function pollControl(): void {
   } catch {}
 }
 
-record({ started: process.argv.slice(2).join(' ') })
+const MARKERS = ['CLAUDECODE', 'CLAUDE_CODE_CHILD_SESSION', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_ENTRYPOINT']
+record({ started: process.argv.slice(2).join(' '), markers: MARKERS.filter((name) => process.env[name] !== undefined).join(',') })
 process.stdin.setRawMode?.(true)
 process.stdin.setEncoding('utf8')
 process.stdin.on('data', input)
