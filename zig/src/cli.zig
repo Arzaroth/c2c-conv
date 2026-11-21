@@ -17,6 +17,8 @@ const Options = struct {
     kinds: std.ArrayList([]const u8) = .empty,
     grep: ?[]const u8 = null,
     limit: i64 = 100,
+    bigtop: ?[]const u8 = null,
+    room: ?[]const u8 = null,
     rest: std.ArrayList([]const u8) = .empty,
     passthrough: std.ArrayList([]const u8) = .empty,
 };
@@ -53,6 +55,12 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
         } else if (eql(u8, a, "--outbox")) {
             i += 1;
             o.outbox = std.meta.stringToEnum(outbox.Mode, args[i]) orelse return error.UnknownOutboxMode;
+        } else if (eql(u8, a, "--bigtop") or eql(u8, a, "--broker")) {
+            i += 1;
+            o.bigtop = args[i];
+        } else if (eql(u8, a, "--room")) {
+            i += 1;
+            o.room = args[i];
         } else if (eql(u8, a, "--f2f")) {
             try o.kinds.append(arena, "f2f");
         } else if (eql(u8, a, "--kind")) {
@@ -124,6 +132,7 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
         .home = init.environ_map.get("HOME") orelse "/",
         .outbox_mode = o.outbox,
         .claude_args = o.passthrough.items,
+        .bigtop = if (o.bigtop) |url| .{ .url = url, .room = o.room orelse o.session } else null,
     });
     var out: [1024]u8 = undefined;
     const text = try std.fmt.bufPrint(&out,
@@ -166,7 +175,11 @@ fn launch(init: std.process.Init, dir: []const u8, cfg: @import("server.zig").Co
             _ = c.dup2(fd, 1);
             _ = c.dup2(fd, 2);
         }
-        Server.run(init.gpa, init.io, cfg) catch |err| {
+        // The parent's I/O thread pool does not survive fork: its workers
+        // stay behind, and the first async call (name resolution, for the
+        // bigtop uplink) waits for them forever.
+        var threaded: std.Io.Threaded = .init(init.gpa, .{ .environ = init.minimal.environ });
+        Server.run(init.gpa, threaded.io(), cfg) catch |err| {
             std.debug.print("[ringmaster] failed: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
@@ -229,6 +242,7 @@ pub fn restart(init: std.process.Init, args: []const [:0]const u8) !void {
         .outbox_mode = snap.outboxMode,
         .claude_args = snap.claude.args,
         .resumed = snap,
+        .bigtop = snap.bigtop,
     });
 
     var out: std.ArrayList(u8) = .empty;
