@@ -1390,6 +1390,9 @@ pub const Server = struct {
             const id = if (eql(u8, cmd, "approve") or eql(u8, cmd, "deny"))
                 idOf(obj) orelse return self.replyError(reply, "which id?")
             else if (self.policy.list().len > 0) self.policy.list()[0].id else return self.replyJson(reply, .{ .ok = true, .pending = 0 });
+            // Released into a full outbox, a message would be lost: it stays
+            // held, and the host is told why.
+            if (approving and self.outbox.list().len >= outbox.MAX_OUTBOX) return self.replyErrorFmt(reply, "the outbox is full ({d}): #{d} stays held until it drains", .{ outbox.MAX_OUTBOX, id });
             const entry = (if (approving) self.policy.approve(id) else self.policy.deny(id)) orelse
                 return self.replyErrorFmt(reply, "no pending message {d}", .{id});
             defer self.policy.freePending(entry);
@@ -1399,18 +1402,31 @@ pub const Server = struct {
             }
             return self.replyJson(reply, .{ .ok = true, .denied = entry });
         }
-        if (eql(u8, cmd, "approve-all") or eql(u8, cmd, "deny-all")) {
-            const approving = eql(u8, cmd, "approve-all");
-            const all = (if (approving) self.policy.approveAll() else self.policy.denyAll()) catch return self.replyError(reply, "out of memory");
+        if (eql(u8, cmd, "deny-all")) {
+            const all = self.policy.denyAll() catch return self.replyError(reply, "out of memory");
             defer {
                 for (all) |e| self.policy.freePending(e);
                 self.gpa.free(all);
             }
-            if (approving) {
-                for (all) |e| _ = self.outbox.add(e.text, e.bozo) catch null;
-                return self.replyJson(reply, .{ .ok = true, .approved = all });
-            }
             return self.replyJson(reply, .{ .ok = true, .denied = all });
+        }
+        if (eql(u8, cmd, "approve-all")) {
+            // As many as the outbox has room for, oldest first; the rest stay
+            // held rather than being released into nothing.
+            var released: std.ArrayList(policy.Pending) = .empty;
+            defer {
+                for (released.items) |e| self.policy.freePending(e);
+                released.deinit(self.gpa);
+            }
+            while (self.policy.list().len > 0 and self.outbox.list().len < outbox.MAX_OUTBOX) {
+                const entry = self.policy.approve(self.policy.list()[0].id) orelse break;
+                released.append(self.gpa, entry) catch {
+                    self.policy.freePending(entry);
+                    break;
+                };
+                _ = self.outbox.add(entry.text, entry.bozo) catch null;
+            }
+            return self.replyJson(reply, .{ .ok = true, .approved = released.items, .pending = self.policy.list().len });
         }
         if (eql(u8, cmd, "cancel")) {
             const id = idOf(obj) orelse return self.replyError(reply, "which id?");
