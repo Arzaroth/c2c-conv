@@ -1,8 +1,8 @@
 #!/bin/sh
-# The container runs one headless session. c2c host --no-attach returns once
-# the session is up, so something has to stay in the foreground: this follows
-# the ringmaster's log until that process exits, and turns docker stop into
-# c2c stop so bozos are told the session ended rather than seeing it vanish.
+# The container runs one headless session. c2c host returns once the session
+# is up, so something has to stay in the foreground: this follows the server's
+# log until that process exits, and turns docker stop into c2c stop so bozos
+# are told the session ended rather than seeing it vanish.
 set -eu
 
 if [ ! -f "$HOME/.claude/.credentials.json" ] && [ -z "${ANTHROPIC_API_KEY:-}" ]; then
@@ -22,12 +22,12 @@ EOF
   exit 1
 fi
 
-c2c host --no-attach --bind 0.0.0.0 "$@"
+c2c host --bind 0.0.0.0 "$@"
 
 meta=$(ls -t "$HOME"/.c2c-conv/*/ringmaster.json | head -n 1)
 dir=$(dirname "$meta")
 session=$(basename "$dir")
-pid=$(node -p "JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')).pid" "$meta")
+pid=$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' "$meta")
 
 trap 'c2c stop -s "$session"' TERM INT
 

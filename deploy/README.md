@@ -1,22 +1,21 @@
 # Deploying the bigtop
 
-The bigtop is the only piece meant to live on a server. It is a single node
-file with no runtime dependencies, it binds loopback, and it holds no state
-worth persisting: rooms exist only while a host is connected.
+The bigtop is the only piece meant to live on a server. It is `c2c bigtop`,
+the same binary as everything else, with the browser client embedded: nothing
+else to install on the server, no node, no checkout. It binds loopback and
+holds no state worth persisting: rooms exist only while a host is connected.
 
-It is compiled from TypeScript, so a checkout has to be built before it will
-run - the unit points at `dist/bigtop/server.js`, and the browser client the
-bigtop serves is built from `web/client.ts` by the same step.
+Build the binary anywhere (`mise run build` makes `zig/zig-out/bin/c2c`,
+ReleaseSafe, linked against glibc only), copy it over, and install the unit:
 
 ```sh
-useradd --system --home /opt/c2c-conv c2c
-git clone <repo> /opt/c2c-conv
-cd /opt/c2c-conv && npm ci && npm run build
-install -m644 /opt/c2c-conv/deploy/c2c-bigtop.service /etc/systemd/system/
+useradd --system --no-create-home c2c
+install -m755 zig/zig-out/bin/c2c /usr/local/bin/c2c
+install -m644 deploy/c2c-bigtop.service /etc/systemd/system/
 systemctl enable --now c2c-bigtop
 ```
 
-Rebuild on every update: `git pull && npm ci && npm run build && systemctl restart c2c-bigtop`.
+An update is the same `install` of the new binary and `systemctl restart c2c-bigtop`.
 
 To serve only your own rooms, give the bigtop a rooms file mapping each room
 to a room key, and add `--rooms /etc/c2c-bigtop/rooms.json` to `ExecStart`.
@@ -58,24 +57,27 @@ proxy's help. Both configs here set the timeouts accordingly.
 `GET /healthz` returns `{"ok":true,"rooms":N}` and is the fastest way to tell
 whether the proxy reaches the bigtop at all.
 
-If the uplink will not connect, `c2c ctl status` shows the bigtop line and the
-ringmaster log carries a diagnosis, because a failed websocket in node reports a
-bare `TypeError` with no reason. The ringmaster probes `/healthz` once per outage to
-turn that into something actionable:
+If the uplink will not connect, `c2c ctl status` shows the bigtop line as
+disconnected, and the host's `~/.c2c-conv/<session>/ringmaster.log` says why:
+the uplink's connection thread logs the actual failure, and the handshake logs
+what the bigtop answered.
 
 ```
-cannot reach bigtop: ECONNREFUSED                    # nothing listening
-cannot reach bigtop: UNABLE_TO_GET_ISSUER_CERT_LOCALLY   # untrusted certificate
-cannot reach bigtop: ENOTFOUND                       # bad hostname
-bigtop is reachable but refused the uplink - check the room name and token
+[bigtop] cannot reach big.example.com:443: ConnectionRefused   # nothing listening
+[bigtop] cannot reach big.example.com:443: TlsCertificateNotVerified   # untrusted certificate
+[bigtop] cannot reach big.example.com:443: UnknownHostName     # bad hostname
+[bigtop] refused: HTTP/1.1 401 bad token                       # room claimed under another token
+[bigtop] refused: HTTP/1.1 409 room already has a host         # a second host on the room
 ```
 
 ## What has actually been tested
 
 The `wss://` path was verified end to end against a TLS terminator in front of
-the bigtop: uplink connected, a bozo joined over TLS, a message reached the
-session and the pane stream came back. Certificate verification is on and is
-enforced - an untrusted certificate is refused rather than ignored.
+the bigtop with the earlier node server: uplink connected, a bozo joined over
+TLS, a message reached the session and the pane stream came back. The Zig
+uplink's TLS client (std's, with the system CA bundle, verification on) has
+been checked against a public `wss://` server; every host and bigtop pairing
+is in the conformance suite over plain `ws://`.
 
 A websocket upgrade has since been carried end to end through a real
 HTTP-aware proxy - Cloudflare's edge, via `c2c host --tunnel` - so the protocol
