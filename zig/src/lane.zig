@@ -52,6 +52,19 @@ pub const Lane = struct {
         return msg;
     }
 
+    // Lines an earlier server kept, cleaned again and cut to the history.
+    pub fn restore(self: *Lane, msgs: []const Message) !void {
+        const from = msgs.len -| F2F_HISTORY;
+        for (msgs[from..]) |m| {
+            const clean = try policy.normalize(self.gpa, m.text);
+            const cut = truncateUtf16(clean, MAX_F2F_TEXT);
+            const owned = try self.gpa.dupe(u8, cut);
+            self.gpa.free(clean);
+            try self.msgs.append(self.gpa, .{ .id = m.id, .from = try self.gpa.dupe(u8, m.from), .text = owned, .at = m.at, .host = m.host });
+            self.next_id = @max(self.next_id, m.id + 1);
+        }
+    }
+
     pub fn history(self: *const Lane) []const Message {
         return self.msgs.items;
     }
@@ -70,6 +83,14 @@ fn truncateUtf16(text: []const u8, max: usize) []const u8 {
         end += slice.len;
     }
     return text[0..end];
+}
+
+test "restore keeps ids and continues after them" {
+    var lane: Lane = .init(std.testing.allocator);
+    defer lane.deinit();
+    try lane.restore(&.{ .{ .id = 7, .from = "a", .text = "kept\nline", .at = 1 } });
+    try std.testing.expectEqualStrings("kept line", lane.history()[0].text);
+    try std.testing.expectEqual(@as(u32, 8), (try lane.say("b", "next", false, 2)).?.id);
 }
 
 test "lines are normalized, capped and kept to the history" {

@@ -17,3 +17,4 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sqlite3.h>
+#include <stdio.h>
