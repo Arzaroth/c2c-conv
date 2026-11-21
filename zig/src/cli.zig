@@ -105,17 +105,55 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
     const token = o.token orelse try arena.dupe(u8, &token_hex);
     const whiteface = try arena.dupe(u8, &wf_hex);
 
-    var argv: std.ArrayList(?[*:0]const u8) = .empty;
-    try argv.append(arena, "claude");
-    for (o.passthrough.items) |p| try argv.append(arena, (try arena.dupeSentinel(u8, p, 0)).ptr);
-    try argv.append(arena, null);
-
     const cwd = if (o.cwd) |d| try arena.dupeSentinel(u8, d, 0) else blk: {
         var buf: [4096]u8 = undefined;
         const got = c.getcwd(&buf, buf.len) orelse return error.NoCwd;
         break :blk try arena.dupeSentinel(u8, std.mem.span(got), 0);
     };
 
+    try launch(init, dir, .{
+        .session = o.session,
+        .state_dir = dir,
+        .port = o.port,
+        .bind = o.bind,
+        .token = token,
+        .whiteface = whiteface,
+        .mode = o.mode,
+        .cwd = cwd,
+        .argv = try claudeArgv(arena, null, o.passthrough.items),
+        .home = init.environ_map.get("HOME") orelse "/",
+        .outbox_mode = o.outbox,
+        .claude_args = o.passthrough.items,
+    });
+    var out: [1024]u8 = undefined;
+    const text = try std.fmt.bufPrint(&out,
+        \\c2c - session "{s}" is live
+        \\
+        \\  bozos       http://{s}:{d}/?t={s}
+        \\  whiteface   http://{s}:{d}/?t={s}&w={s}
+        \\
+    , .{ o.session, o.bind, o.port, token, o.bind, o.port, token, whiteface });
+    try sys.writeAll(1, text);
+}
+
+fn claudeArgv(arena: std.mem.Allocator, resume_id: ?[]const u8, args: []const []const u8) ![]const ?[*:0]const u8 {
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    try argv.append(arena, "claude");
+    if (resume_id) |id| {
+        try argv.append(arena, "--resume");
+        try argv.append(arena, (try arena.dupeSentinel(u8, id, 0)).ptr);
+    }
+    for (args) |p| try argv.append(arena, (try arena.dupeSentinel(u8, p, 0)).ptr);
+    try argv.append(arena, null);
+    return argv.items;
+}
+
+// Forks the server into its own session, logging to the state dir, and
+// returns once it has written ringmaster.json.
+fn launch(init: std.process.Init, dir: []const u8, cfg: @import("server.zig").Config) !void {
+    const arena = init.arena.allocator();
+    const meta = try std.fmt.allocPrintSentinel(arena, "{s}/ringmaster.json", .{dir}, 0);
+    _ = c.unlink(meta.ptr);
     const pid = c.fork();
     if (pid < 0) return error.ForkFailed;
     if (pid == 0) {
@@ -128,25 +166,12 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
             _ = c.dup2(fd, 1);
             _ = c.dup2(fd, 2);
         }
-        Server.run(init.gpa, init.io, .{
-            .session = o.session,
-            .state_dir = dir,
-            .port = o.port,
-            .bind = o.bind,
-            .token = token,
-            .whiteface = whiteface,
-            .mode = o.mode,
-            .cwd = cwd,
-            .argv = argv.items,
-            .home = init.environ_map.get("HOME") orelse "/",
-            .outbox_mode = o.outbox,
-        }) catch |err| {
+        Server.run(init.gpa, init.io, cfg) catch |err| {
             std.debug.print("[ringmaster] failed: {s}\n", .{@errorName(err)});
             std.process.exit(1);
         };
         std.process.exit(0);
     }
-
     var tries: usize = 0;
     while (!fileExists(meta) and tries < 150) : (tries += 1) {
         var status: c_int = 0;
@@ -157,15 +182,85 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
         std.debug.print("ringmaster failed to start - see {s}/ringmaster.log\n", .{dir});
         std.process.exit(1);
     }
-    var out: [1024]u8 = undefined;
-    const text = try std.fmt.bufPrint(&out,
-        \\c2c - session "{s}" is live
+}
+
+// A new server for a running session, after a hotfix or a crash: the old one
+// hands over (or is found dead), and the new one resumes claude's conversation
+// and puts back the links, the lane and both queues (decision 0018).
+pub fn restart(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const o = try parse(arena, args);
+    const dir = try stateDir(arena, init.environ_map, o.session);
+    const ctl_path = try std.fmt.allocPrintSentinel(arena, "{s}/control.sock", .{dir}, 0);
+    const meta_path = try std.fmt.allocPrintSentinel(arena, "{s}/ringmaster.json", .{dir}, 0);
+
+    if (request(arena, dir, "{\"cmd\":\"handover\"}") catch null) |_| {
+        var tries: usize = 0;
+        while (fileExists(ctl_path) and tries < 300) : (tries += 1) _ = c.usleep(50_000);
+    }
+    if (fileExists(ctl_path)) {
+        if (metaPid(arena, meta_path)) |pid| {
+            std.debug.print("the ringmaster (pid {d}) did not hand over, killing it\n", .{pid});
+            _ = c.kill(pid, c.SIGKILL);
+            _ = c.usleep(300_000);
+        }
+    }
+
+    const snap_path = try std.fmt.allocPrintSentinel(arena, "{s}/snapshot.json", .{dir}, 0);
+    const snap = @import("snapshot.zig").read(arena, snap_path) catch {
+        std.debug.print("nothing saved for \"{s}\" to restart from - c2c host starts one\n", .{o.session});
+        std.process.exit(1);
+    };
+    _ = c.unlink(ctl_path.ptr);
+
+    const wf_hex = sys.randomHex(16);
+    const whiteface = snap.whiteface orelse try arena.dupe(u8, &wf_hex);
+    try launch(init, dir, .{
+        .session = snap.session,
+        .state_dir = dir,
+        .port = snap.port,
+        .bind = snap.bind,
+        .token = snap.token,
+        .whiteface = whiteface,
+        .mode = snap.mode,
+        .cwd = try arena.dupeSentinel(u8, snap.claude.cwd, 0),
+        .argv = try claudeArgv(arena, snap.claude.sessionId, snap.claude.args),
+        .home = init.environ_map.get("HOME") orelse "/",
+        .outbox_mode = snap.outboxMode,
+        .claude_args = snap.claude.args,
+        .resumed = snap,
+    });
+
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena,
+        \\c2c - session "{s}" has a new ringmaster
         \\
         \\  bozos       http://{s}:{d}/?t={s}
         \\  whiteface   http://{s}:{d}/?t={s}&w={s}
+        \\  claude      {s}
+        \\  kept        mode {s}, {d} f2f lines, {d} held, {d} in the outbox
+        \\  trust is per connection, so anyone trusted personally is back on the room default.
         \\
-    , .{ o.session, o.bind, o.port, token, o.bind, o.port, token, whiteface });
-    try sys.writeAll(1, text);
+    , .{
+        snap.session,                                                                      snap.bind, snap.port, snap.token, snap.bind, snap.port, snap.token, whiteface,
+        if (snap.claude.sessionId != null) "resumed its conversation" else "started fresh: its session was never found",
+        @tagName(snap.mode),
+        snap.f2f.len,
+        snap.pending.len,
+        snap.outbox.len,
+    });
+    try sys.writeAll(1, out.items);
+}
+
+fn metaPid(arena: std.mem.Allocator, path: [:0]const u8) ?c.pid_t {
+    const fd = c.open(path.ptr, c.O_RDONLY);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = c.read(fd, &buf, buf.len);
+    if (n <= 0) return null;
+    const parsed = std.json.parseFromSliceLeaky(struct { pid: c.pid_t }, arena, buf[0..@intCast(n)], .{ .ignore_unknown_fields = true }) catch return null;
+    return parsed.pid;
 }
 
 // Sends one request and returns the reply line, or null when nothing listens.

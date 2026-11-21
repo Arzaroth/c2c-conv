@@ -10,6 +10,7 @@ test {
     _ = @import("server.zig");
     _ = @import("transcript.zig");
     _ = @import("ledger.zig");
+    _ = @import("snapshot.zig");
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -21,6 +22,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, sub, "stop")) return cli.stop(init, rest);
     if (std.mem.eql(u8, sub, "ctl")) return cli.ctl(init, rest);
     if (std.mem.eql(u8, sub, "log")) return cli.log(init, rest);
+    if (std.mem.eql(u8, sub, "restart") or std.mem.eql(u8, sub, "resume")) return cli.restart(init, rest);
     if (std.mem.eql(u8, sub, "spike")) return @import("spike.zig").run(init, rest);
     std.debug.print(
         \\usage: c2c host [--session S] [--port P] [--bind H] [--token T] [--cwd D] [--yolo] [-- claude args]

@@ -14,6 +14,7 @@ const Pty = @import("pty.zig").Pty;
 const web = @import("web.zig");
 const transcript = @import("transcript.zig");
 const ledger_mod = @import("ledger.zig");
+const snapshot_mod = @import("snapshot.zig");
 
 pub const Config = struct {
     session: []const u8,
@@ -29,6 +30,9 @@ pub const Config = struct {
     rows: u16 = 50,
     home: []const u8,
     outbox_mode: outbox.Mode = .drain,
+    // claude's own arguments, without --resume: what the snapshot keeps.
+    claude_args: []const []const u8 = &.{},
+    resumed: ?snapshot_mod.Snapshot = null,
 };
 
 const DEFAULT_SCROLLBACK = 5000;
@@ -158,6 +162,11 @@ pub const Server = struct {
     tail: transcript.Tail = undefined,
     tail_polled: i64 = 0,
     ledger: ?ledger_mod.Ledger = null,
+    snapshot_dirty: bool = true,
+    persisted: i64 = 0,
+    typed: ?u32 = null,
+    known_session: bool = false,
+    handover: bool = false,
     running: bool = true,
     buf: [64 * 1024]u8 = undefined,
 
@@ -174,6 +183,17 @@ pub const Server = struct {
         self.outbox.mode = cfg.outbox_mode;
         self.token = try gpa.dupe(u8, cfg.token);
         self.wf_token = try gpa.dupe(u8, cfg.whiteface);
+        if (cfg.resumed) |snap| {
+            const pending = try gpa.alloc(policy.Pending, snap.pending.len);
+            defer gpa.free(pending);
+            for (snap.pending, pending) |e, *p| p.* = .{ .id = e.id, .text = e.text, .bozo = e.bozo, .at = e.at };
+            try self.policy.restore(pending);
+            const entries = try gpa.alloc(outbox.Entry, snap.outbox.len);
+            defer gpa.free(entries);
+            for (snap.outbox, entries) |e, *o| o.* = .{ .id = e.id, .text = e.text, .bozo = e.bozo, .at = e.at };
+            try self.outbox.restore(entries);
+            try self.lane.restore(snap.f2f);
+        }
         self.policy.listener = .{ .ctx = &self, .call = onPolicyEvent };
         self.outbox.listener = .{ .ctx = &self, .call = onOutboxEvent };
         defer self.deinit();
@@ -200,7 +220,7 @@ pub const Server = struct {
             defer gpa.free(ledger_path);
             self.ledger = ledger_mod.Ledger.open(ledger_path);
         } else |_| {}
-        self.record(.{ .kind = .start, .who = "host", .text = "hosted" });
+        self.record(.{ .kind = .start, .who = "host", .text = if (cfg.resumed != null) "restarted" else "hosted" });
         sys.setNonBlocking(self.pty.master);
 
         try self.writeMeta();
@@ -210,7 +230,56 @@ pub const Server = struct {
             if (stop_requested.load(.acquire)) break;
             try self.tick();
         }
+        if (self.handover) {
+            if (self.tail.session_id == null) self.tail.locate() catch {};
+            self.persist();
+        } else self.removeSnapshot();
         self.shutdown();
+    }
+
+    fn removeSnapshot(self: *Server) void {
+        const p = self.path("snapshot.json") catch return;
+        defer self.gpa.free(p);
+        _ = c.unlink(p.ptr);
+    }
+
+    // Kept current on every change, so a crash can be resumed as well as a
+    // handover. The head typed into the pane and not yet confirmed stays out.
+    fn persist(self: *Server) void {
+        self.snapshot_dirty = false;
+        self.persisted = clock.monoMs();
+        const pending = self.gpa.alloc(snapshot_mod.Entry, self.policy.list().len) catch return;
+        defer self.gpa.free(pending);
+        for (self.policy.list(), pending) |p, *e| e.* = .{ .id = p.id, .text = p.text, .bozo = p.bozo, .at = p.at };
+        var queued: std.ArrayList(snapshot_mod.Entry) = .empty;
+        defer queued.deinit(self.gpa);
+        for (self.outbox.list()) |o| {
+            if (self.typed != null and self.typed.? == o.id) continue;
+            queued.append(self.gpa, .{ .id = o.id, .text = o.text, .bozo = o.bozo, .at = o.at }) catch return;
+        }
+        const p = self.path("snapshot.json") catch return;
+        defer self.gpa.free(p);
+        snapshot_mod.write(self.gpa, p, .{
+            .session = self.cfg.session,
+            .port = self.cfg.port,
+            .bind = self.cfg.bind,
+            .token = self.token,
+            .whiteface = self.wf_token,
+            .mode = self.policy.mode,
+            .outboxMode = self.outbox.mode,
+            .pending = pending,
+            .outbox = queued.items,
+            .f2f = self.lane.history(),
+            .claude = .{ .sessionId = self.tail.session_id, .cwd = self.cfg.cwd, .args = self.cfg.claude_args },
+        }) catch |err| std.debug.print("[snapshot] {s}\n", .{@errorName(err)});
+    }
+
+    fn maybePersist(self: *Server) void {
+        if (!self.known_session and self.tail.session_id != null) {
+            self.known_session = true;
+            self.snapshot_dirty = true;
+        }
+        if (self.snapshot_dirty and clock.monoMs() - self.persisted >= 100) self.persist();
     }
 
     fn deinit(self: *Server) void {
@@ -252,7 +321,9 @@ pub const Server = struct {
 
     fn shutdown(self: *Server) void {
         for (self.conns.items) |conn| {
-            if (conn.hoinked) self.sendJson(conn, .{ .type = "bye", .text = "the session was stopped" });
+            // A handover keeps every link: the browsers reconnect to the next
+            // server, so they get no bye telling them to stop.
+            if (conn.hoinked and !self.handover) self.sendJson(conn, .{ .type = "bye", .text = "the session ended" });
             self.sendFrame(conn, .close, "");
             _ = sys.send(conn.fd, conn.out.items) catch {};
         }
@@ -308,6 +379,7 @@ pub const Server = struct {
         self.refreshState();
         self.deliver();
         self.reap();
+        self.maybePersist();
     }
 
     // The pane.
@@ -451,6 +523,7 @@ pub const Server = struct {
         // actually there blocks.
         const drafted = self.readDraft() orelse !through;
         if (drafted) return self.retry(now, .draft);
+        self.typed = entry.id;
         self.pty.write(entry.text) catch return self.settleHead(.{ .fail = .@"error" });
         self.delivery = .{ .typed = now };
     }
@@ -461,12 +534,14 @@ pub const Server = struct {
     }
 
     fn settleHead(self: *Server, outcome: outbox.Outcome) void {
+        self.typed = null;
         self.outbox.finish(outcome);
         self.delivery = .idle;
     }
 
     fn onOutboxEvent(ctx: *anyopaque, event: outbox.Event) void {
         const self: *Server = @ptrCast(@alignCast(ctx));
+        self.snapshot_dirty = true;
         switch (event) {
             .changed => self.broadcastJson(.{ .type = "outbox", .entries = self.outbox.list(), .mode = self.outbox.mode }),
             .failed => |f| {
@@ -486,6 +561,7 @@ pub const Server = struct {
 
     fn onPolicyEvent(ctx: *anyopaque, event: policy.Event) void {
         const self: *Server = @ptrCast(@alignCast(ctx));
+        self.snapshot_dirty = true;
         self.recordPolicy(event);
         switch (event) {
             .queued => |p| if (self.whiteface_holder) |wf| self.sendJson(wf, .{ .type = "policy:queued", .id = p.id, .text = p.text, .bozo = p.bozo, .at = p.at }),
@@ -705,6 +781,7 @@ pub const Server = struct {
             const body = str(obj, "text") orelse return;
             const msg = (self.lane.say(conn.name, body, false, clock.wallMs()) catch return) orelse return;
             self.record(.{ .kind = .f2f, .who = msg.from, .text = msg.text });
+            self.snapshot_dirty = true;
             self.broadcastJson(.{ .type = "f2f", .msg = msg, .nonce = str(obj, "nonce") });
         } else if (std.mem.eql(u8, kind, "name")) {
             const raw = str(obj, "name") orelse return;
@@ -950,8 +1027,9 @@ pub const Server = struct {
         const cmd = str(parsed.value.object, "cmd") orelse "";
         self.control(parsed.value.object, cmd, &reply);
         self.answerCtl(ctl, reply.items);
-        if (std.mem.eql(u8, cmd, "stop")) {
+        if (std.mem.eql(u8, cmd, "stop") or std.mem.eql(u8, cmd, "handover")) {
             self.flushCtl(ctl);
+            self.handover = std.mem.eql(u8, cmd, "handover");
             self.running = false;
         }
     }
@@ -1073,6 +1151,7 @@ pub const Server = struct {
             const body = str(obj, "text") orelse "";
             const msg = (self.lane.say("host", body, true, clock.wallMs()) catch null) orelse return self.replyError(reply, "nothing to say");
             self.record(.{ .kind = .f2f, .who = "host", .text = msg.text });
+            self.snapshot_dirty = true;
             self.broadcastJson(.{ .type = "f2f", .msg = msg });
             return self.replyJson(reply, .{ .ok = true, .said = msg });
         }
@@ -1098,6 +1177,7 @@ pub const Server = struct {
         }
         if (eql(u8, cmd, "stop")) return self.replyJson(reply, .{ .ok = true, .stopping = true });
         if (eql(u8, cmd, "rotate")) return self.rotate(reply);
+        if (eql(u8, cmd, "handover")) return self.replyJson(reply, .{ .ok = true, .stopping = true });
         self.replyErrorFmt(reply, "unknown command: {s}", .{cmd});
     }
 
@@ -1117,6 +1197,7 @@ pub const Server = struct {
             return self.replyError(reply, "out of memory");
         };
         self.record(.{ .kind = .rotate, .who = "host" });
+        self.snapshot_dirty = true;
         self.gpa.free(self.token);
         self.gpa.free(self.wf_token);
         self.token = new_token;
