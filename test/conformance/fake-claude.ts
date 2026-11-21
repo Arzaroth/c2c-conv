@@ -21,7 +21,7 @@ let ctlRead = 0
 // per live pid naming the session, and the session's JSONL.
 const resumed = process.argv.indexOf('--resume')
 const SESSION_ID = resumed !== -1 ? process.argv[resumed + 1] : `fake-${process.pid}-${Date.now()}`
-const TRANSCRIPT = join(homedir(), '.claude', 'projects', process.cwd().replace(/\//g, '-'), `${SESSION_ID}.jsonl`)
+const TRANSCRIPT = join(homedir(), '.claude', 'projects', process.cwd().replace(/[^A-Za-z0-9-]/g, '-'), `${SESSION_ID}.jsonl`)
 mkdirSync(join(homedir(), '.claude', 'sessions'), { recursive: true })
 mkdirSync(join(TRANSCRIPT, '..'), { recursive: true })
 writeFileSync(join(homedir(), '.claude', 'sessions', `${process.pid}.json`), JSON.stringify({ sessionId: SESSION_ID, cwd: process.cwd() }))

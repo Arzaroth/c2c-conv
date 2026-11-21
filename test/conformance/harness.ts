@@ -81,7 +81,10 @@ export class Session {
     this.#root = await mkdtemp('/tmp/c2c-')
     const home = join(this.#root, 'home')
     const bin = join(this.#root, 'bin')
-    await Promise.all([mkdir(home), mkdir(bin)])
+    // claude runs in a dotted directory, as in a worktree, which is where a
+    // transcript lookup that only replaced slashes went wrong.
+    const cwd = join(this.#root, 'work.tree')
+    await Promise.all([mkdir(home), mkdir(bin), mkdir(cwd)])
     await writeFile(join(bin, 'claude'), `#!/bin/sh\nexec "${process.execPath}" "${FAKE}" "$@"\n`)
     await chmod(join(bin, 'claude'), 0o755)
     // A cloudflared that announces a quick tunnel named after its own pid, and
@@ -120,7 +123,7 @@ export class Session {
       via.push('--bigtop', `ws://127.0.0.1:${this.#bigtopPort}`, '--room', this.room)
     }
     await this.cli('host', '--no-attach', '--session', this.name, '--port', String(this.#port),
-      '--token', this.token, '--cwd', this.#root, ...(yolo ? ['--yolo'] : []),
+      '--token', this.token, '--cwd', cwd, ...(yolo ? ['--yolo'] : []),
       ...(outbox ? ['--outbox', outbox] : []), ...(tunnel ? ['--tunnel'] : []), ...via, ...(claudeArgs.length ? ['--', ...claudeArgs] : []))
     if (bigtop) {
       await until('the room to be claimed', 15_000, async () => {
