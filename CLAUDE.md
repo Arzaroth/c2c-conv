@@ -2,14 +2,16 @@
 
 Share one interactive Claude Code session with other people: they watch the
 pane in a browser and, when the host lets them, type into it as genuine human
-input. How it works is in `brain/` (start at `brain/BRAIN.md`); this file holds
-the rules a change can break, each with the incident behind it.
+input. The server is one Zig binary (`zig/`) on ghostty's terminal core; the
+browser client is TypeScript (`web/`), embedded into the binary. How it works
+is in `brain/` (start at `brain/BRAIN.md`); this file holds the rules a change
+can break, each with the incident behind it.
 
 ## Develop
 
 ```bash
-mise run check    # both TypeScript builds, no emit (the only lint)
-mise run test     # build, then node --test over dist/test (needs tmux)
+mise run check    # type-check web/ and the suite, compile the server
+mise run test     # build, zig unit tests, then the conformance suite on the binary
 mise run local    # share a session here, loopback only
 ```
 
@@ -17,108 +19,123 @@ Work lands on `master` as layered `[<branch>] type(scope): ...` commits. Pushing
 is the user's call. Releases: the `release` skill; a finished branch: the
 `feature-treatment` skill.
 
-## The gate is in the ringmaster
+## The gate is in the server
 
-Every check on what a bozo may do (`Policy.submit`, `Policy.submitKey`,
-`WHITEFACE_COMMANDS`, the whiteface claim) runs in the ringmaster, never only in
-`web/`. A bozo can open its own websocket and send anything the protocol
-declares, so a UI that hides a button guards nothing. Keys are refused in the
-gallery for everyone but the whiteface. Zavatta exposes no approve, deny, mode,
-trust or whiteface tool: an agent that could release its own messages collapses
-the gate (`brain/decisions.md` 0010). A new control command decides explicitly
-whether it belongs in `WHITEFACE_COMMANDS`; `status` (carries the token),
-`stop`, `rotate` (its reply is the only copy of the new link) and `say` do not.
+Every check on what a bozo may do (`Policy.submit`, `Policy.submitKey` in
+`zig/src/policy.zig`, `WHITEFACE_COMMANDS` and the whiteface claim in
+`zig/src/server.zig`) runs in the server, never only in `web/`. A bozo can open
+its own websocket and send anything the protocol declares, so a UI that hides a
+button guards nothing. Keys are refused in the gallery for everyone but the
+whiteface. Zavatta exposes no approve, deny, mode, trust or whiteface tool: an
+agent that could release its own messages collapses the gate
+(`brain/decisions.md` 0010). A new control command decides explicitly whether
+it belongs in `WHITEFACE_COMMANDS`; `status` (carries the links), `stop`,
+`handover`, `rotate` (its reply is the only copy of the new link) and `say` do
+not.
 
 ## Writing to the pane
 
-The outbox is the only writer of text to the pane. Nothing calls `tmux.submit`
-outside `Ringmaster#deliver`, which waits for a prompt, refuses to type over the
-host's draft, and settles after each send. An approved message once arrived
+The outbox is the only writer of text to the pane. Nothing writes text to the
+PTY outside the delivery steps in `server.zig` (`attempt`, `deliver`), which
+wait for a prompt, wait until the pane has printed nothing for 300ms, refuse to
+type over a draft, and settle after each send. An approved message once arrived
 while the workspace-trust dialog was up; its trailing Enter picked `No, exit`
-and killed the session. A cleared message is never dropped for being busy: it
-waits with its reason on it. Only a dead pane, a failed write or a full outbox
-loses one, loudly
-(`test/outbox.test.ts`).
+and killed the session. The pane spike hit the same dialog from the other side:
+claude draws it before it reads input, so a Down sent at once was dropped and
+the next Enter picked `No, exit` again. That is what the quiet wait is for. A
+cleared message is never dropped for being busy: it waits with its reason on its
+outbox entry. Only a dead pane, a failed write or a full outbox loses one,
+loudly (`zig/src/outbox.zig` tests, `test/conformance.test.ts`).
 
-Text goes through `send-keys -l --` so bozo input is never a key name
-(`test/tmux.integration.test.ts` uses `C-u` because tmux sends anything else
-literally anyway). Newlines are collapsed by `normalize()` before injection.
+Bozo text goes to the PTY as bytes and is never read as a key name; keys are
+only the names in `ALLOWED_KEYS`, encoded by `zig/src/keys.zig`. Newlines are
+collapsed by `normalize()` before anything is queued.
 
 ## Reading the pane
 
-State comes from the plain `capture-pane`: with `-e` tmux wraps each word in its
-own SGR pair and phrase matching never matches. The draft comes from the
-coloured one: claude paints a dim suggestion into the empty box, and reading it
-as a draft wedged every queued message behind a line nobody typed. The input box
-is found structurally (a `❯` under a rule), never by the footer or a bare marker
-(`test/screen.test.ts`).
+State comes from libghostty's cells (`zig/src/screen.zig`), never a byte
+stream. The draft is read with faint cells dropped: claude paints a dim
+suggestion into the empty box, and reading it as a draft wedged every queued
+message behind a line nobody typed. claude draws its cursor in the empty box as
+a no-break space, which must read as blank: the TS server only got that right
+because JS `trim()` strips every Unicode space. The input box is found
+structurally (a `❯` under a rule, near the bottom), never by the footer or a
+bare marker.
 
-## tmux
+## The PTY and the terminal
 
-- The c2c server is `-L c2c -f /dev/null`. Do not load the host's config.
-- A host binding never prints: `run-shell` output opens a view-mode pane, the
-  next injected text was read as copy-mode keys, and `send-keys` hung forever.
-  Keep the `>/dev/null 2>&1`, keep `copy-mode` as a pane state, keep the 10s
-  timeout on every tmux call.
-- Every `display-message` goes through `notify`, which doubles `#`: what it
-  carries is a bozo's name or words, and tmux expands `#{...}`.
-- `history-limit` is set before `new-session`; a pane ignores it afterwards.
-- Bindings resolve `#{session_name}` at keypress: key tables are server-global.
+- claude's terminal queries are answered (`write_pty`, `device_attributes`):
+  without the answers claude does not start.
+- Named keys go through libghostty's encoder with the terminal's current modes.
+  claude pushes the kitty keyboard protocol once it reads input, and a C-u sent
+  as `0x15` after that was typed as a literal `u`.
+- The forked server builds its own `std.Io.Threaded`: the parent's pool does
+  not survive `fork`, and the first name lookup (the bigtop uplink) waited for
+  its workers forever.
+- The server is one `poll()` loop over libc, no threads, so "one writer" holds
+  without a lock. The only threads are the uplink's pump (blocking TCP and TLS
+  relayed over a socketpair); never call a blocking std I/O function from the
+  loop.
 
-## A restart keeps the session
+## A restart resurrects the session
 
-`c2c restart` moves a running session to a new ringmaster through
-`snapshot.json` (`brain/features/restart.md`). State a bozo would miss on
-reconnect goes in `SessionSnapshot` and through a `restore()` that reapplies the
-caps; per-bozo trust never does. A real stop kills cloudflared and removes the
-snapshot; only a handover releases the tunnel, and SIGTERM is a real stop. A
+`c2c restart` moves a session to a new server through `snapshot.json`
+(`brain/features/restart.md`, decision 0018). claude dies with the old server
+and comes back as `claude --resume <session>`, so the session id has to be in
+the snapshot: it is read from the descriptor claude writes at start
+(`~/.claude/sessions/<pid>.json`), not from the transcript, which only appears
+with the first message; a restart before anyone spoke once came back with no
+conversation. State a bozo would miss on reconnect goes in `Snapshot` and is
+restored; per-bozo trust never does. A real stop kills cloudflared and removes
+the snapshot; only a handover leaves the tunnel, and SIGTERM is a real stop. A
 message typed into the pane and not yet confirmed stays out of the snapshot, or
-the next ringmaster types it twice.
+the next server types it twice.
 
 ## The ledger is a record, never a path
 
-`ledger.sqlite` (`brain/features/ledger.md`) is written by the ringmaster as
-things happen and read only by `c2c log`. Nothing waits on it: `Ledger.record`
-never throws and `node:sqlite` is optional, because a full disk must cost the
+`ledger.sqlite` (`brain/features/ledger.md`) is written by the server as things
+happen and read only by `c2c log`. Nothing waits on it: `Ledger.record` never
+fails and opening it never fails the session, because a full disk must cost the
 record, not the session. It never holds the token.
 
 ## The f2f lane never reaches the pane
 
-Not a flag on the submit path: the lane has no code path to `tmux` beyond
-`notify`. Keep it that way (`brain/decisions.md` 0011).
+Not a flag on the submit path: `zig/src/lane.zig` holds lines and nothing else,
+and the server's f2f handler never touches the outbox or the PTY. Keep it that
+way (`brain/decisions.md` 0011).
 
 ## Anything a bozo can grow is capped
 
 Frames, text, the pending queue, the outbox, the lane, bozos per session and per
-room, bigtop rooms. A new collection a bozo can add to gets a cap and a row in
-`brain/architecture/protocol.md`'s limits table. The 4GiB-declared-frame test
-against a live ringmaster is the reason the frame cap exists.
+room, bigtop rooms, request headers, control lines, each connection's send
+backlog. A new collection a bozo can add to gets a cap and a row in
+`brain/architecture/protocol.md`'s limits table.
 
 ## The wire
 
-`types/protocol.d.ts` is the one contract, ambient for both builds, consumed by
-the ringmaster, the bigtop, `web/` and zavatta. A new message is declared there,
-checked at runtime on receipt, and handled by each consumer that can see it. The
-bigtop passes bozo traffic through unchanged; there is one client. Old spellings
-(`spectator`, `ring`, `broker`, `--broker`) keep working. Mode aliases live in
-`ALIASES` (`src/policy.ts`) and are duplicated in `MODE_ALIASES` (`src/cli.ts`);
-a new spelling goes in both until they are merged.
+`types/protocol.d.ts` is the one contract: `web/` compiles against it and the
+Zig server mirrors it by hand, so a new message is declared there, built and
+checked in `server.zig`, handled by `web/`, zavatta and the bigtop where they
+see it, and covered by a conformance scenario. The conformance suite is how
+drift is caught; it imports nothing from the server. The bigtop passes bozo
+traffic through, re-serialised but unchanged; there is one client. Old
+spellings (`spectator`, `ring`, `broker`, `--broker`) keep working, in
+`policy.asMode` and `main.zig`.
 
-`src/ws.ts` fires `close` synchronously inside `close()`. Anything that closes
-sockets it is iterating takes them out of its map first: the bigtop once
-reported waiting bozos it was dropping to the host that had just arrived, as a
-`leave` for someone who never joined. `the host dialling in drops waiting bozos
-so they rejoin it` (`test/bigtop.test.ts`) asserts the host sees a `join` next.
+## One binary, nothing to install
 
-A reserved bigtop room's host side is claimed with the room key, never the
-token: every bozo holds the token, and the room outlives its host.
-`a bozo token cannot claim the host side of a reserved room` asserts it.
+Libraries are compiled in, vendored and pinned by hash in `zig/build.zig.zon`
+(libghostty-vt, the SQLite amalgamation), and `web/` is embedded; nothing is
+fetched at runtime and a bozo's browser loads nothing from a CDN. node and pnpm
+are build and test tools only. A new compiled-in library is a decision for
+`brain/decisions.md` (0019), not a convenience.
 
-## No runtime dependencies
+## Zig
 
-Everything in `package.json` is a dev dependency, the websocket is hand-rolled in
-`src/ws.ts`, and xterm is bundled. Adding a runtime dependency is a decision for
-`brain/decisions.md`, not a convenience.
+zig is pinned to 0.17.1 in `mise.toml` and libghostty-vt needs it; its std is
+still moving, so OS calls go through libc via the translate-c module
+(`zig/src/c.h`) rather than `std.posix`. Unit tests use the testing allocator,
+so a leak fails them.
 
 ## The brain (knowledge base)
 
