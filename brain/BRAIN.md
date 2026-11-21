@@ -45,6 +45,7 @@ use the indexes.
 | [protocol.md](architecture/protocol.md) | The hand-rolled websocket, the bozo message vocabulary, the control dispatcher, limits. |
 | [transports.md](architecture/transports.md) | Loopback, `--bind`, `--tunnel`, the bigtop and its uplink protocol, reserved rooms. |
 | [security.md](architecture/security.md) | Tokens, the state dir, what each mode can do, rotate and kick. |
+| [zig.md](architecture/zig.md) | The Zig server replacing node and tmux, in progress: its loop, delivery, and what is left to port. |
 | [testing.md](architecture/testing.md) | The unit suite, the real-tmux integration test, CI. |
 
 ## Features (the what) - [features/index.md](features/index.md)
