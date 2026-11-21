@@ -107,7 +107,8 @@ became worth it.
 The websocket server is RFC 6455 on `node:http` upgrades, and the client bundle
 inlines xterm. A built checkout runs with nothing installed and a bozo's browser
 loads nothing from a CDN. Chosen over `ws` and a CDN-hosted xterm for supply
-chain surface and for a bigtop that deploys with no `node_modules`.
+chain surface and for a bigtop that deploys with no `node_modules`. To be
+superseded by 0019 when the Zig server lands.
 
 ### 0016 A reserved room is claimed with its own key
 
@@ -198,7 +199,8 @@ rather than a child, because a quick tunnel's URL cannot be asked for twice, so
 a ringmaster that dies uncleanly leaves a public URL pointing at a dead port
 until `c2c stop`. And the whiteface secret is on disk, at 0600 in the 0700 state
 dir next to the token that is already there. Trust stays out: it is per
-connection by design (0009), and a restart drops every connection.
+connection by design (0009), and a restart drops every connection. To be
+superseded by 0018 when the Zig server lands.
 
 ### 0015 The ledger uses the SQLite built into node
 
@@ -212,8 +214,92 @@ never-load-bearing stance as the transcript. It sits beside `snapshot.json`
 rather than replacing it: the snapshot is the state a restart needs and is
 removed on stop; the ledger is history and is kept.
 
+## Without tmux
+
+Taken, and in progress on `zig/`: until the port lands, the shipped server is
+still the TS one on tmux, and every doc outside this section describes it.
+
+### 0016 A Zig server on libghostty-vt replaces node and tmux
+
+tmux was rented for four jobs: owning the PTY, rendering the screen the outbox
+reads, encoding keys, and the host's attach. Most rules in `CLAUDE.md` are its
+traps (bindings that print, `#` expansion, copy mode, `history-limit` order,
+server-global key tables), and it is one more thing to install, which is why
+the integration test went red on bare CI. The server becomes one Zig binary
+that forks claude under `forkpty` and feeds its output to ghostty's VT core,
+pinned to `vt-1.0.1` (which needs zig 0.17). A spike against Claude Code
+2.1.330 read every state the outbox depends on: trust dialog, prompt, busy, a
+typed draft, `/model`'s picker. The ghost suggestion is told apart by the
+cell's faint flag rather than by diffing two captures.
+
+Rejected:
+
+- **Rust**, which had every library ready (`portable-pty`, `alacritty_terminal`,
+  `tokio`). libghostty-vt is the core of a terminal people ship, with a C ABI
+  frozen at 1.0, and in Zig a PTY is a libc call.
+- **node plus `node-pty`**: a native runtime dependency on every install, and
+  still a headless emulator to bundle.
+- **node plus a small PTY helper binary**: two artifacts to build and version
+  instead of one.
+- **Keeping tmux behind a `Pane` interface**: keeps every trap and the install.
+
+What the spike showed tmux had been doing for us, which the server now does
+itself:
+
+- **It answers claude's terminal queries** through `write_pty` and
+  `device_attributes`. Without those claude does not start.
+- **It encodes keys against the terminal's modes.** claude pushes the kitty
+  keyboard protocol once it is reading, and a C-u sent as `0x15` after that is
+  typed as a literal `u`. Keys go through libghostty's encoder.
+- **It hid a startup race.** claude draws the trust dialog before it reads
+  input. A Down sent in that window is dropped and the next Enter picks
+  `No, exit`, so keys and deliveries wait for the pane to go quiet.
+- **JS `trim()` hid a no-break space.** claude draws its cursor in the empty
+  box as U+00A0, and a port that only strips ASCII spaces reads it as a draft.
+
+Accepted costs: zig moves fast, so it is pinned in `mise.toml`. Websocket,
+HTTP and the bigtop uplink's TLS are hand-written or from std, as the
+websocket already was. `types/protocol.d.ts` stays the contract for `web/`, and
+the Zig types mirror it by hand, with the conformance suite catching drift.
+
+### 0017 No attach: the host is the whiteface
+
+Nobody attached: sessions are run from the web UI or through zavatta, and the
+attach caused more incidents than it served. So there is no `c2c attach`, no
+prefix keys, no status line and no `display-message`. The host holds the
+whiteface link, and `c2c ctl` stays for scripts on the machine. An attach
+client of our own (raw stdin, a reserved status row, a prefix intercept) was
+rejected as a downgrade of tmux that nobody would use. When this lands it
+breaks a checkout, so it is a minor bump (0013). The draft guard then protects
+against the whiteface's own keypad rather than a person at a terminal.
+
+### 0018 A server restart resurrects rather than hands over
+
+With the PTY inside the server, claude's process dies with it. A session is
+resurrected instead: on start with a `snapshot.json`, the server spawns
+`claude --resume <sessionId>` in the same cwd, the id the transcript tail
+already finds, and restores links, tunnel, lane and both queues as 0014 did.
+What is lost is whatever was in flight: a running tool call and an open
+dialog. A message typed into the pane and not confirmed still stays out of the
+snapshot. Rejected: a separate PTY-holding process that outlives the server,
+the Rex or Zellij persistent-server shape. It is a second process that must
+never need a hotfix, and rebuilding a screen from a truncated byte buffer can
+draw the wrong one. Supersedes 0014's "keeps the tmux session" once the port
+lands.
+
+### 0019 One binary, nothing to install
+
+0007's point was supply chain surface and a checkout that runs with nothing
+installed. In a compiled binary the rule becomes: libraries are compiled in,
+vendored and pinned by hash in `build.zig.zon` (libghostty-vt, and the SQLite
+amalgamation when the ledger moves), nothing is fetched at runtime, and the
+`web/` bundle is embedded. node and pnpm stay as dev tools for building `web/`
+and running the test suite. A new compiled-in library is still a decision
+here. Supersedes 0007 once the port lands.
+
 ## Sources
 
+- `zig/build.zig.zon`, `zig/src/screen.zig`, `zig/src/keys.zig`, `zig/src/main.zig`
 - `src/tmux.ts`, `src/policy.ts`, `src/outbox.ts`, `src/ringmaster.ts`
 - `src/whiteface.ts`, `src/zavatta.ts`, `src/f2f.ts`, `src/tunnel.ts`, `src/ws.ts`
 - `CHANGELOG.md`, release commits (`git log --grep 'chore(release)'`)

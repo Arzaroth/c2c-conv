@@ -30,6 +30,10 @@ Vocabulary owned by the tools underneath is deliberately left alone.
 - **handover** - one ringmaster giving its running session to the next, by
   `c2c restart`: links, tunnel, lane and queues kept, trust dropped.
   [features/restart.md](features/restart.md). Avoid: reload, resume (an alias).
+- **resurrection** - the Zig server's replacement for a handover: claude dies
+  with the server and comes back as `claude --resume <sessionId>`, with the
+  snapshot reapplied around it. In progress on `zig/`
+  ([decisions.md](decisions.md#0018-a-server-restart-resurrects-rather-than-hands-over)).
 - **ledger** - `ledger.sqlite`, the per-session record of what happened, read
   with `c2c log`. [features/ledger.md](features/ledger.md). Avoid: audit log,
   history (that is the transcript tab).
