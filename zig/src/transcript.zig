@@ -3,7 +3,7 @@ const c = @import("c");
 const clock = @import("clock.zig");
 
 pub const MAX_HISTORY = 500;
-const RETRY_MS = 2000;
+const RETRY_MS = 500;
 const MAX_LINE = 4 * 1024 * 1024;
 
 pub const Entry = struct {
@@ -156,24 +156,29 @@ pub const Tail = struct {
         }
     }
 
-    fn locate(self: *Tail) !void {
+    // The session id comes from the descriptor, which claude writes at start;
+    // the JSONL only appears with the first message. The id is kept as soon as
+    // it is known, because a restart needs it to resume the conversation.
+    pub fn locate(self: *Tail) !void {
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const desc_path = try std.fmt.allocPrintSentinel(a, "{s}/.claude/sessions/{d}.json", .{ self.home, self.pid }, 0);
-        const raw = try readSmall(a, desc_path);
-        const desc = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
-        if (desc != .object) return error.BadDescriptor;
-        const session_id = str(desc.object, "sessionId") orelse return error.BadDescriptor;
-        const cwd = str(desc.object, "cwd") orelse return error.BadDescriptor;
-        const slug = try a.dupe(u8, cwd);
+        if (self.session_id == null) {
+            const desc_path = try std.fmt.allocPrintSentinel(a, "{s}/.claude/sessions/{d}.json", .{ self.home, self.pid }, 0);
+            const raw = try readSmall(a, desc_path);
+            const desc = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+            if (desc != .object) return error.BadDescriptor;
+            const session_id = str(desc.object, "sessionId") orelse return error.BadDescriptor;
+            const cwd = str(desc.object, "cwd") orelse return error.BadDescriptor;
+            self.session_id = try self.gpa.dupe(u8, session_id);
+            self.cwd = try self.gpa.dupe(u8, cwd);
+        }
+        const slug = try a.dupe(u8, self.cwd.?);
         std.mem.replaceScalar(u8, slug, '/', '-');
-        const path = try std.fmt.allocPrintSentinel(a, "{s}/.claude/projects/{s}/{s}.jsonl", .{ self.home, slug, session_id }, 0);
+        const path = try std.fmt.allocPrintSentinel(a, "{s}/.claude/projects/{s}/{s}.jsonl", .{ self.home, slug, self.session_id.? }, 0);
         const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
         if (fd < 0) return error.NoTranscript;
         self.fd = fd;
-        self.session_id = try self.gpa.dupe(u8, session_id);
-        self.cwd = try self.gpa.dupe(u8, cwd);
         std.debug.print("[transcript] {s}\n", .{path});
     }
 };
