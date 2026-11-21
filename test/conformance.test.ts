@@ -498,3 +498,18 @@ scenario('claude is a session of its own, not a child of whoever ran c2c', {}, a
   await alice.ready()
   assert.deepEqual(await s.markers(), [''], 'no Claude Code parent-session marker reached claude')
 })
+
+scenario('a message is never released into a full outbox', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  await s.fake('dialog')
+  alice.send({ type: 'submit', text: 'held one' })
+  await alice.waitFor((m) => m.type === 'pending')
+  await s.ctl('mode', 'yolo')
+  for (let i = 0; i < 50; i++) alice.send({ type: 'submit', text: `queued ${i}` })
+  await alice.waitFor((m) => m.type === 'outbox' && m.entries.length === 50)
+
+  await assert.rejects(s.ctl('approve', '1'), /outbox is full/)
+  assert.match(await s.ctl('status'), /pending:\n  #1  alice: held one/, 'it stays held')
+  assert.match(await s.ctl('approve-all'), /"pending": 1/)
+})
