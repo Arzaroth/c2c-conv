@@ -13,6 +13,7 @@ test {
     _ = @import("snapshot.zig");
     _ = @import("bigtop.zig");
     _ = @import("uplink.zig");
+    _ = @import("tunnel.zig");
 }
 
 pub fn main(init: std.process.Init) !void {

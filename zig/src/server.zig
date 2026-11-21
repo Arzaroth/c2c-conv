@@ -16,6 +16,7 @@ const transcript = @import("transcript.zig");
 const ledger_mod = @import("ledger.zig");
 const snapshot_mod = @import("snapshot.zig");
 const uplink = @import("uplink.zig");
+const tunnel_mod = @import("tunnel.zig");
 
 pub const Config = struct {
     session: []const u8,
@@ -35,6 +36,8 @@ pub const Config = struct {
     claude_args: []const []const u8 = &.{},
     resumed: ?snapshot_mod.Snapshot = null,
     bigtop: ?snapshot_mod.Bigtop = null,
+    tunnel: bool = false,
+    cloudflared: [:0]const u8 = "cloudflared",
 };
 
 const BACKOFF_MIN = 500;
@@ -190,6 +193,8 @@ pub const Server = struct {
     handover: bool = false,
     io: std.Io = undefined,
     uplink: ?Uplink = null,
+    tunnel: ?tunnel_mod.Tunnel = null,
+    tunnel_log: [:0]u8 = @constCast(""),
     running: bool = true,
     buf: [64 * 1024]u8 = undefined,
 
@@ -248,6 +253,7 @@ pub const Server = struct {
         self.record(.{ .kind = .start, .who = "host", .text = if (cfg.resumed != null) "restarted" else "hosted" });
         sys.setNonBlocking(self.pty.master);
 
+        if (cfg.tunnel) self.startTunnel();
         try self.writeMeta();
         std.debug.print("[ringmaster] listening on http://{s}:{d}/?t={s}\n", .{ cfg.bind, cfg.port, cfg.token });
 
@@ -297,6 +303,7 @@ pub const Server = struct {
             .f2f = self.lane.history(),
             .claude = .{ .sessionId = self.tail.session_id, .cwd = self.cfg.cwd, .args = self.cfg.claude_args },
             .bigtop = if (self.uplink) |u| .{ .url = u.url, .room = u.room } else null,
+            .tunnel = if (self.tunnel) |t| .{ .wanted = true, .pid = if (t.pid > 0) t.pid else null, .url = t.url } else .{},
         }) catch |err| std.debug.print("[snapshot] {s}\n", .{@errorName(err)});
     }
 
@@ -318,6 +325,7 @@ pub const Server = struct {
         self.lane.deinit();
         self.tail.deinit();
         if (self.ledger) |*l| l.close();
+        if (self.tunnel_log.len > 0) self.gpa.free(self.tunnel_log);
         if (self.uplink) |*u| {
             if (u.fd >= 0) _ = c.close(u.fd);
             u.response.deinit(self.gpa);
@@ -334,11 +342,13 @@ pub const Server = struct {
 
     const Links = struct {
         url: []u8,
+        tunnel: ?[]u8,
         bigtop: ?[]u8,
         whitefaceUrl: []u8,
 
         fn deinit(self: Links, gpa: std.mem.Allocator) void {
             gpa.free(self.url);
+            if (self.tunnel) |t| gpa.free(t);
             if (self.bigtop) |b| gpa.free(b);
             gpa.free(self.whitefaceUrl);
         }
@@ -349,10 +359,12 @@ pub const Server = struct {
     fn links(self: *Server) !Links {
         const url = try std.fmt.allocPrint(self.gpa, "http://{s}:{d}/?t={s}", .{ self.cfg.bind, self.cfg.port, self.token });
         errdefer self.gpa.free(url);
+        const tun = if (self.tunnel) |t| (if (t.url) |u| try std.fmt.allocPrint(self.gpa, "{s}/?t={s}", .{ u, self.token }) else null) else null;
+        errdefer if (tun) |t| self.gpa.free(t);
         const big = if (self.uplink) |u| try uplink.bozoUrl(self.gpa, u.url, u.room, self.token) else null;
         errdefer if (big) |b| self.gpa.free(b);
-        const wf = try std.fmt.allocPrint(self.gpa, "{s}&w={s}", .{ big orelse url, self.wf_token });
-        return .{ .url = url, .bigtop = big, .whitefaceUrl = wf };
+        const wf = try std.fmt.allocPrint(self.gpa, "{s}&w={s}", .{ tun orelse big orelse url, self.wf_token });
+        return .{ .url = url, .tunnel = tun, .bigtop = big, .whitefaceUrl = wf };
     }
 
     fn writeMeta(self: *Server) !void {
@@ -364,6 +376,7 @@ pub const Server = struct {
             .port = self.cfg.port,
             .bind = self.cfg.bind,
             .url = l.url,
+            .tunnel = l.tunnel,
             .whitefaceUrl = l.whitefaceUrl,
             .bigtop = if (l.bigtop) |b| .{ .url = b } else null,
         }, .{});
@@ -391,6 +404,9 @@ pub const Server = struct {
             while (tries < 20 and c.waitpid(self.pty.pid, &status, c.WNOHANG) == 0) : (tries += 1) _ = c.usleep(50_000);
             if (tries == 20) _ = c.kill(self.pty.pid, c.SIGKILL);
         }
+        // The tunnel dies with the session; only a handover leaves it running
+        // for the next server.
+        if (self.tunnel) |*t| if (!self.handover) t.stop();
         _ = c.close(self.listen_fd);
         _ = c.close(self.ctl_fd);
         inline for (.{ "control.sock", "ringmaster.json" }) |name| {
@@ -437,6 +453,7 @@ pub const Server = struct {
         if (up_revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) self.readUplink();
         if (up_revents & c.POLLOUT != 0) self.flushUplink();
         self.connectUplink();
+        self.pollTunnel();
 
         self.checkChild();
         self.pollTranscript();
@@ -1061,6 +1078,36 @@ pub const Server = struct {
         }
     }
 
+    // The tunnel.
+
+    fn startTunnel(self: *Server) void {
+        self.tunnel_log = self.path("cloudflared.log") catch return;
+        self.tunnel = .{ .port = self.cfg.port, .log_path = self.tunnel_log };
+        const t = &self.tunnel.?;
+        if (self.cfg.resumed) |snap| if (snap.tunnel.pid) |pid| if (snap.tunnel.url) |url| {
+            if (t.adopt(@intCast(pid), url)) {
+                std.debug.print("[tunnel] kept {s} (cloudflared {d})\n", .{ url, pid });
+                return;
+            }
+        };
+        t.start(self.cfg.cloudflared) catch |err| {
+            std.debug.print("[tunnel] {s}\n", .{@errorName(err)});
+            self.tunnel = null;
+        };
+    }
+
+    fn pollTunnel(self: *Server) void {
+        const t = if (self.tunnel) |*t| t else return;
+        switch (t.poll()) {
+            .none => return,
+            .announced => std.debug.print("[tunnel] {s}\n", .{t.url.?}),
+            .closed => std.debug.print("[tunnel] cloudflared exited\n", .{}),
+            .timed_out => std.debug.print("[tunnel] cloudflared did not announce a URL in time - see {s}\n", .{self.tunnel_log}),
+        }
+        self.writeMeta() catch {};
+        self.snapshot_dirty = true;
+    }
+
     // The bigtop uplink.
 
     fn anyBigtopBozo(self: *Server) bool {
@@ -1323,7 +1370,7 @@ pub const Server = struct {
             const l = self.links() catch return;
             defer l.deinit(self.gpa);
             const connected = if (self.uplink) |u| u.state == .open else false;
-            return self.replyJson(reply, .{ .ok = true, .session = self.cfg.session, .mode = self.policy.mode, .outboxMode = self.outbox.mode, .bozos = bozos, .pending = self.policy.list(), .outbox = self.outbox.list(), .url = l.url, .whitefaceUrl = l.whitefaceUrl, .bigtop = if (l.bigtop) |b| .{ .url = b, .connected = connected } else null });
+            return self.replyJson(reply, .{ .ok = true, .session = self.cfg.session, .mode = self.policy.mode, .outboxMode = self.outbox.mode, .bozos = bozos, .pending = self.policy.list(), .outbox = self.outbox.list(), .url = l.url, .tunnel = l.tunnel, .whitefaceUrl = l.whitefaceUrl, .bigtop = if (l.bigtop) |b| .{ .url = b, .connected = connected } else null });
         }
         if (eql(u8, cmd, "who")) {
             const bozos = self.roster() catch return self.replyError(reply, "out of memory");

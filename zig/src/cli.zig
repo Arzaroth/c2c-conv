@@ -19,6 +19,7 @@ const Options = struct {
     limit: i64 = 100,
     bigtop: ?[]const u8 = null,
     room: ?[]const u8 = null,
+    tunnel: bool = false,
     rest: std.ArrayList([]const u8) = .empty,
     passthrough: std.ArrayList([]const u8) = .empty,
 };
@@ -58,6 +59,8 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
         } else if (eql(u8, a, "--bigtop") or eql(u8, a, "--broker")) {
             i += 1;
             o.bigtop = args[i];
+        } else if (eql(u8, a, "--tunnel")) {
+            o.tunnel = true;
         } else if (eql(u8, a, "--room")) {
             i += 1;
             o.room = args[i];
@@ -133,16 +136,48 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
         .outbox_mode = o.outbox,
         .claude_args = o.passthrough.items,
         .bigtop = if (o.bigtop) |url| .{ .url = url, .room = o.room orelse o.session } else null,
+        .tunnel = o.tunnel,
+        .cloudflared = try @import("tunnel.zig").resolve(arena, init.environ_map, cwd),
     });
-    var out: [1024]u8 = undefined;
-    const text = try std.fmt.bufPrint(&out,
-        \\c2c - session "{s}" is live
-        \\
-        \\  bozos       http://{s}:{d}/?t={s}
-        \\  whiteface   http://{s}:{d}/?t={s}&w={s}
-        \\
-    , .{ o.session, o.bind, o.port, token, o.bind, o.port, token, whiteface });
-    try sys.writeAll(1, text);
+    try printLinks(arena, dir, o.session, "is live", o.tunnel);
+}
+
+const Meta = struct {
+    url: []const u8,
+    tunnel: ?[]const u8 = null,
+    whitefaceUrl: []const u8,
+    bigtop: ?struct { url: []const u8 } = null,
+};
+
+fn readMeta(arena: std.mem.Allocator, dir: []const u8) ?Meta {
+    const path = std.fmt.allocPrintSentinel(arena, "{s}/ringmaster.json", .{dir}, 0) catch return null;
+    const fd = c.open(path.ptr, c.O_RDONLY);
+    if (fd < 0) return null;
+    defer _ = c.close(fd);
+    var buf: [8192]u8 = undefined;
+    const n = c.read(fd, &buf, buf.len);
+    if (n <= 0) return null;
+    return std.json.parseFromSliceLeaky(Meta, arena, buf[0..@intCast(n)], .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
+}
+
+// The links as the server wrote them, waiting for a tunnel's URL when one was
+// asked for: cloudflared takes a few seconds to announce it.
+fn printLinks(arena: std.mem.Allocator, dir: []const u8, session: []const u8, what: []const u8, wants_tunnel: bool) !void {
+    var meta = readMeta(arena, dir) orelse return error.NoMeta;
+    var tries: usize = 0;
+    while (wants_tunnel and meta.tunnel == null and tries < 60) : (tries += 1) {
+        _ = c.usleep(500_000);
+        meta = readMeta(arena, dir) orelse meta;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "c2c - session \"{s}\" {s}\n\n", .{ session, what });
+    if (meta.tunnel) |t| try out.print(arena, "  tunnel      {s}\n", .{t});
+    if (meta.bigtop) |b| try out.print(arena, "  bigtop      {s}\n", .{b.url});
+    try out.print(arena, "  local       {s}\n", .{meta.url});
+    try out.print(arena, "  whiteface   {s}\n    (your own link: it gives approve, deny and the mode switch - keep it to yourself)\n", .{meta.whitefaceUrl});
+    if (wants_tunnel and meta.tunnel == null) try out.appendSlice(arena, "\n  note: cloudflared has not reported a URL yet; c2c ctl status shows it once it has.\n");
+    try out.append(arena, '\n');
+    try sys.writeAll(1, out.items);
 }
 
 fn claudeArgv(arena: std.mem.Allocator, resume_id: ?[]const u8, args: []const []const u8) ![]const ?[*:0]const u8 {
@@ -243,20 +278,18 @@ pub fn restart(init: std.process.Init, args: []const [:0]const u8) !void {
         .claude_args = snap.claude.args,
         .resumed = snap,
         .bigtop = snap.bigtop,
+        .tunnel = snap.tunnel.wanted,
+        .cloudflared = try @import("tunnel.zig").resolve(arena, init.environ_map, snap.claude.cwd),
     });
 
+    try printLinks(arena, dir, snap.session, "has a new ringmaster", snap.tunnel.wanted);
     var out: std.ArrayList(u8) = .empty;
     try out.print(arena,
-        \\c2c - session "{s}" has a new ringmaster
-        \\
-        \\  bozos       http://{s}:{d}/?t={s}
-        \\  whiteface   http://{s}:{d}/?t={s}&w={s}
         \\  claude      {s}
         \\  kept        mode {s}, {d} f2f lines, {d} held, {d} in the outbox
         \\  trust is per connection, so anyone trusted personally is back on the room default.
         \\
     , .{
-        snap.session,                                                                      snap.bind, snap.port, snap.token, snap.bind, snap.port, snap.token, whiteface,
         if (snap.claude.sessionId != null) "resumed its conversation" else "started fresh: its session was never found",
         @tagName(snap.mode),
         snap.f2f.len,
@@ -306,6 +339,15 @@ pub fn stop(init: std.process.Init, args: []const [:0]const u8) !void {
         var tries: usize = 0;
         while (fileExists(ctl_path) and tries < 100) : (tries += 1) _ = c.usleep(50_000);
     }
+    // A server that died without stopping leaves its cloudflared running,
+    // still a public URL, and a snapshot c2c restart would bring back.
+    const snap_path = try std.fmt.allocPrintSentinel(arena, "{s}/snapshot.json", .{dir}, 0);
+    if (@import("snapshot.zig").read(arena, snap_path)) |left| {
+        if (left.tunnel.pid) |pid| {
+            if (@import("tunnel.zig").isTunnelFor(@intCast(pid), left.port)) _ = c.kill(@intCast(pid), c.SIGTERM);
+        }
+    } else |_| {}
+    _ = c.unlink(snap_path.ptr);
     var out: [256]u8 = undefined;
     try sys.writeAll(1, try std.fmt.bufPrint(&out, "stopped \"{s}\"\n", .{o.session}));
 }
