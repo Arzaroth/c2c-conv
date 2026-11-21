@@ -410,3 +410,63 @@ scenario('restart keeps the same tunnel', { tunnel: true }, async (s) => {
   await s.cli('restart', '--session', s.name)
   assert.equal(await tunnelOf(s), before, 'cloudflared was handed over, not restarted')
 })
+
+scenario('zavatta offers an agent no host tools', {}, async (s) => {
+  const agent = s.zavatta()
+  const init = await agent.initialize()
+  assert.ok(init.capabilities.tools)
+  const { result } = await agent.request('tools/list')
+  const names = result.tools.map((t: any) => t.name).sort()
+  assert.deepEqual(names, ['c2c_f2f', 'c2c_history', 'c2c_press', 'c2c_say', 'c2c_screen', 'c2c_scrollback', 'c2c_send', 'c2c_status', 'c2c_wait'])
+})
+
+scenario("an agent's message waits for the host like anyone's", {}, async (s) => {
+  const agent = s.zavatta()
+  await agent.initialize()
+  assert.match(await agent.tool('c2c_send', { text: 'from the agent' }), /Queued as #1/)
+  assert.match(await agent.tool('c2c_wait', { seconds: 1 }), /Nothing happened in 1s/)
+  await s.ctl('approve', '1')
+  assert.match(await agent.tool('c2c_wait', { for: 'idle', seconds: 20 }), /The session is free/)
+  assert.deepEqual(await s.submitted(), ['from the agent'])
+  let history = ''
+  for (let i = 0; i < 50 && !/#1 typed: from the agent/.test(history); i++) {
+    history = await agent.tool('c2c_history')
+    if (!/#1 typed/.test(history)) await sleep(200)
+  }
+  assert.match(history, /#1 typed: from the agent/)
+})
+
+scenario('an agent reads the screen and the lane, and cannot press in the gallery', {}, async (s) => {
+  const bob = await s.bozo('bob')
+  await bob.ready()
+  const agent = s.zavatta('zara')
+  await agent.initialize()
+  const screen = await agent.tool('c2c_screen')
+  assert.match(screen, /auto mode on/)
+  assert.doesNotMatch(screen, /\x1b/)
+  assert.match(await agent.tool('c2c_say', { text: 'agent here' }), /did not see it/)
+  const line = await bob.waitFor((m) => m.type === 'f2f')
+  assert.equal(line.msg.from, 'zara')
+  assert.match(await agent.tool('c2c_f2f'), /zara: agent here/)
+  assert.match(await agent.tool('c2c_press', { key: 'Enter' }), /Refused/)
+  assert.match(await agent.tool('c2c_status'), /mode: gallery/)
+  await sleep(300)
+  assert.deepEqual(await s.log(), [])
+})
+
+// Only a server that declares the channel capability pushes; the TS one asks
+// its agent to poll, so there is nothing to check against it.
+scenario('a channel push tells the agent about the lane without being asked', {}, async (s) => {
+  const bob = await s.bozo('bob')
+  await bob.ready()
+  const agent = s.zavatta()
+  const init = await agent.initialize()
+  if (!init.capabilities.experimental?.['claude/channel']) return
+  assert.ok(init.instructions)
+  bob.send({ type: 'f2f', text: 'heads up, do not deploy', nonce: 'n' })
+  for (let i = 0; i < 60 && !agent.notifications.length; i++) await sleep(100)
+  const push = agent.notifications.find((n) => n.method === 'notifications/claude/channel')
+  assert.ok(push, 'a channel notification arrived')
+  assert.match(push.params.content, /bob said in the f2f lane \(not to the session\): heads up, do not deploy/)
+  assert.match(push.params.meta.kind, /lane/)
+})

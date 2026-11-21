@@ -71,6 +71,7 @@ export class Session {
   #port = 0
   #env: NodeJS.ProcessEnv = {}
   #bozos: Bozo[] = []
+  #agents: Agent[] = []
   #bigtop: ChildProcess | null = null
   #bigtopPort = 0
   readonly room = `room${process.pid}x${sessions}`
@@ -228,7 +229,17 @@ export class Session {
     })
   }
 
+  // An agent joined over MCP, driven over its stdio.
+  zavatta(name = 'zavatta'): Agent {
+    const [cmd, argv] = SERVER ? [SERVER, ['zavatta']] : [process.execPath, [CLI, 'zavatta']]
+    const child = spawn(cmd, [...argv, '--session', this.name, '--name', name], { env: this.#env, stdio: ['pipe', 'pipe', 'ignore'] })
+    const agent = new Agent(child)
+    this.#agents.push(agent)
+    return agent
+  }
+
   async stop(): Promise<void> {
+    for (const agent of this.#agents) agent.close()
     for (const bozo of this.#bozos) bozo.close()
     try {
       await this.cli('stop', '--session', this.name)
@@ -291,5 +302,61 @@ export class Bozo {
 
   close(): void {
     this.#socket.close()
+  }
+}
+
+export class Agent {
+  readonly notifications: any[] = []
+  #child: ChildProcess
+  #next = 1
+  #waiting = new Map<number, (msg: any) => void>()
+  #buffer = ''
+
+  constructor(child: ChildProcess) {
+    this.#child = child
+    child.stdout!.setEncoding('utf8')
+    child.stdout!.on('data', (chunk: string) => {
+      this.#buffer += chunk
+      let nl: number
+      while ((nl = this.#buffer.indexOf('\n')) !== -1) {
+        const line = this.#buffer.slice(0, nl)
+        this.#buffer = this.#buffer.slice(nl + 1)
+        if (!line.trim()) continue
+        const msg = JSON.parse(line)
+        if (msg.id !== undefined && this.#waiting.has(msg.id)) {
+          this.#waiting.get(msg.id)!(msg)
+          this.#waiting.delete(msg.id)
+        } else if (msg.method) this.notifications.push(msg)
+      }
+    })
+  }
+
+  request(method: string, params: unknown = {}, ms = 20_000): Promise<any> {
+    const id = this.#next++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no answer to ${method}`)), ms)
+      this.#waiting.set(id, (msg) => {
+        clearTimeout(timer)
+        resolve(msg)
+      })
+      this.#child.stdin!.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+    })
+  }
+
+  async initialize(): Promise<any> {
+    const reply = await this.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'conformance', version: '1' } })
+    this.#child.stdin!.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n')
+    return reply.result
+  }
+
+  // A tool's text, or the error it failed with.
+  async tool(name: string, args: Record<string, unknown> = {}): Promise<string> {
+    const reply = await this.request('tools/call', { name, arguments: args })
+    if (reply.error) throw new Error(reply.error.message)
+    return reply.result.content[0].text
+  }
+
+  close(): void {
+    this.#child.kill()
   }
 }
