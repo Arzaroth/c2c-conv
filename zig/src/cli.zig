@@ -4,6 +4,7 @@ const c = @import("c");
 const sys = @import("sys.zig");
 const policy = @import("policy.zig");
 const Server = @import("server.zig").Server;
+const outbox = @import("outbox.zig");
 
 const Options = struct {
     session: []const u8 = "c2c",
@@ -12,6 +13,7 @@ const Options = struct {
     token: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
     mode: policy.Mode = .gallery,
+    outbox: outbox.Mode = .drain,
     rest: std.ArrayList([]const u8) = .empty,
     passthrough: std.ArrayList([]const u8) = .empty,
 };
@@ -45,6 +47,9 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
         } else if (eql(u8, a, "--mode")) {
             i += 1;
             o.mode = try policy.asMode(args[i]);
+        } else if (eql(u8, a, "--outbox")) {
+            i += 1;
+            o.outbox = std.meta.stringToEnum(outbox.Mode, args[i]) orelse return error.UnknownOutboxMode;
         } else if (eql(u8, a, "--no-attach")) {
             // There is no attach: the host is always the whiteface.
         } else {
@@ -117,6 +122,8 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
             .mode = o.mode,
             .cwd = cwd,
             .argv = argv.items,
+            .home = init.environ_map.get("HOME") orelse "/",
+            .outbox_mode = o.outbox,
         }) catch |err| {
             std.debug.print("[ringmaster] failed: {s}\n", .{@errorName(err)});
             std.process.exit(1);
@@ -199,7 +206,7 @@ pub fn ctl(init: std.process.Init, args: []const [:0]const u8) !void {
 
 fn controlRequest(arena: std.mem.Allocator, sub: []const u8, args: []const []const u8) !?[]const u8 {
     const eql = std.mem.eql;
-    const simple = [_][]const u8{ "status", "list", "approve-all", "deny-all", "approve-next", "deny-next", "outbox", "cancel-all", "who" };
+    const simple = [_][]const u8{ "status", "rotate", "list", "approve-all", "deny-all", "approve-next", "deny-next", "outbox", "cancel-all", "who" };
     for (simple) |s| if (eql(u8, sub, s)) return try std.json.Stringify.valueAlloc(arena, .{ .cmd = sub }, .{});
     const ided = [_][]const u8{ "approve", "deny", "cancel", "bump" };
     for (ided) |s| if (eql(u8, sub, s)) {

@@ -12,6 +12,7 @@ const outbox = @import("outbox.zig");
 const Lane = @import("lane.zig").Lane;
 const Pty = @import("pty.zig").Pty;
 const web = @import("web.zig");
+const transcript = @import("transcript.zig");
 
 pub const Config = struct {
     session: []const u8,
@@ -25,7 +26,12 @@ pub const Config = struct {
     argv: []const ?[*:0]const u8,
     cols: u16 = 200,
     rows: u16 = 50,
+    home: []const u8,
+    outbox_mode: outbox.Mode = .drain,
 };
+
+const DEFAULT_SCROLLBACK = 5000;
+const HISTORY_LIMIT = 10000;
 
 const MAX_REQUEST = 8192;
 const MAX_BACKLOG = 16 * 1024 * 1024;
@@ -146,6 +152,10 @@ pub const Server = struct {
     lane: Lane,
     delivery: Delivery = .idle,
     whiteface_holder: ?*Conn = null,
+    token: []u8 = &.{},
+    wf_token: []u8 = &.{},
+    tail: transcript.Tail = undefined,
+    tail_polled: i64 = 0,
     running: bool = true,
     buf: [64 * 1024]u8 = undefined,
 
@@ -159,6 +169,9 @@ pub const Server = struct {
         };
         current = &self;
         self.policy.mode = cfg.mode;
+        self.outbox.mode = cfg.outbox_mode;
+        self.token = try gpa.dupe(u8, cfg.token);
+        self.wf_token = try gpa.dupe(u8, cfg.whiteface);
         self.policy.listener = .{ .ctx = &self, .call = onPolicyEvent };
         self.outbox.listener = .{ .ctx = &self, .call = onOutboxEvent };
         defer self.deinit();
@@ -180,6 +193,7 @@ pub const Server = struct {
         self.stream = .init(.{ .allocator = gpa, .handler = handler });
 
         self.pty = try Pty.spawnIn(cfg.argv, cfg.cwd, cfg.cols, cfg.rows);
+        self.tail = .init(gpa, cfg.home, self.pty.pid);
         sys.setNonBlocking(self.pty.master);
 
         try self.writeMeta();
@@ -200,6 +214,9 @@ pub const Server = struct {
         self.policy.deinit();
         self.outbox.deinit();
         self.lane.deinit();
+        self.tail.deinit();
+        self.gpa.free(self.token);
+        self.gpa.free(self.wf_token);
     }
 
     fn path(self: *Server, name: []const u8) ![:0]u8 {
@@ -207,9 +224,9 @@ pub const Server = struct {
     }
 
     fn writeMeta(self: *Server) !void {
-        const url = try std.fmt.allocPrint(self.gpa, "http://{s}:{d}/?t={s}", .{ self.cfg.bind, self.cfg.port, self.cfg.token });
+        const url = try std.fmt.allocPrint(self.gpa, "http://{s}:{d}/?t={s}", .{ self.cfg.bind, self.cfg.port, self.token });
         defer self.gpa.free(url);
-        const wf = try std.fmt.allocPrint(self.gpa, "{s}&w={s}", .{ url, self.cfg.whiteface });
+        const wf = try std.fmt.allocPrint(self.gpa, "{s}&w={s}", .{ url, self.wf_token });
         defer self.gpa.free(wf);
         const json = try std.json.Stringify.valueAlloc(self.gpa, .{
             .session = self.cfg.session,
@@ -279,6 +296,7 @@ pub const Server = struct {
         if (fds.items[1].revents & c.POLLIN != 0) self.acceptCtls();
 
         self.checkChild();
+        self.pollTranscript();
         self.refreshState();
         self.deliver();
         self.reap();
@@ -315,6 +333,17 @@ pub const Server = struct {
         if (!self.pane_alive) return;
         self.pane_alive = false;
         self.setState(.dead);
+    }
+
+    fn pollTranscript(self: *Server) void {
+        const now = clock.monoMs();
+        if (now - self.tail_polled < 250) return;
+        self.tail_polled = now;
+        self.tail.poll(self, onTranscript);
+    }
+
+    fn onTranscript(self: *Server, entry: transcript.Entry) void {
+        self.broadcastJson(.{ .type = "transcript", .entry = entry });
     }
 
     fn snapshot(self: *Server) ?screen.Snapshot {
@@ -367,7 +396,8 @@ pub const Server = struct {
                 var buf: [32]u8 = undefined;
                 const enter = keys.encode(&self.term, "Enter", &buf) catch "\r";
                 self.pty.write(enter) catch return self.settleHead(.{ .fail = .@"error" });
-                self.delivery = .{ .settle = .{ .deadline = now + 5000, .next = now + 250, .empties = 0 } };
+                const settle_ms: i64 = if (self.outbox.mode == .through) 1500 else 5000;
+                self.delivery = .{ .settle = .{ .deadline = now + settle_ms, .next = now + 250, .empties = 0 } };
             },
             .settle => |*s| {
                 if (now >= s.deadline) return self.settleHead(.ok);
@@ -391,8 +421,9 @@ pub const Server = struct {
             return;
         };
         if (!self.pane_alive) return self.settleHead(.{ .fail = .dead });
+        const through = self.outbox.mode == .through;
         const state = self.readState();
-        if (state != .prompt) return self.retry(now, switch (state) {
+        if (state != .prompt and !(through and state == .busy)) return self.retry(now, switch (state) {
             .dead => .dead,
             .@"copy-mode" => .@"copy-mode",
             .dialog => .dialog,
@@ -400,11 +431,13 @@ pub const Server = struct {
             .prompt => .prompt,
             .unknown => .unknown,
         });
-        if (now - self.last_output < QUIET_MS) {
+        if (state == .prompt and now - self.last_output < QUIET_MS) {
             self.delivery = .{ .backoff = now + 50 };
             return;
         }
-        const drafted = self.readDraft() orelse true;
+        // A busy session may not draw the box at all; only a draft that is
+        // actually there blocks.
+        const drafted = self.readDraft() orelse !through;
         if (drafted) return self.retry(now, .draft);
         self.pty.write(entry.text) catch return self.settleHead(.{ .fail = .@"error" });
         self.delivery = .{ .typed = now };
@@ -508,7 +541,7 @@ pub const Server = struct {
 
         var token_buf: [256]u8 = undefined;
         const token = queryParam(target, "t", &token_buf) orelse "";
-        if (!sys.timingSafeEql(token, self.cfg.token)) return self.refuse(conn, "401 Unauthorized");
+        if (!sys.timingSafeEql(token, self.token)) return self.refuse(conn, "401 Unauthorized");
         if (self.bozoCount() >= policy.MAX_BOZOS) return self.refuse(conn, "429 Too Many Requests");
         const k = key orelse return self.refuse(conn, "400 Bad Request");
 
@@ -640,6 +673,15 @@ pub const Server = struct {
             }
         } else if (std.mem.eql(u8, kind, "refresh")) {
             self.sendScreen(conn);
+        } else if (std.mem.eql(u8, kind, "scrollback")) {
+            const asked: usize = if (obj.get("lines")) |v| switch (v) {
+                .integer => |i| if (i > 0) @intCast(@min(i, HISTORY_LIMIT)) else DEFAULT_SCROLLBACK,
+                .float => |f| if (f >= 1) @intFromFloat(@min(f, HISTORY_LIMIT)) else DEFAULT_SCROLLBACK,
+                else => DEFAULT_SCROLLBACK,
+            } else DEFAULT_SCROLLBACK;
+            const data = screen.scrollback(self.gpa, &self.term, asked) catch return;
+            defer self.gpa.free(data);
+            self.sendJson(conn, .{ .type = "scrollback", .data = data, .cols = self.cfg.cols, .rows = self.cfg.rows, .lines = std.mem.count(u8, data, "\n") + 1 });
         } else if (isWhitefaceCommand(kind)) {
             var reply: std.ArrayList(u8) = .empty;
             defer reply.deinit(self.gpa);
@@ -661,7 +703,7 @@ pub const Server = struct {
         }
         var refused = false;
         if (whiteface) |wf| {
-            if (sys.timingSafeEql(wf, self.cfg.whiteface) and (self.whiteface_holder == null or self.whiteface_holder == conn)) {
+            if (sys.timingSafeEql(wf, self.wf_token) and (self.whiteface_holder == null or self.whiteface_holder == conn)) {
                 conn.whiteface = true;
                 self.whiteface_holder = conn;
             } else refused = true;
@@ -685,6 +727,9 @@ pub const Server = struct {
         });
         if (refused) self.sendJson(conn, .{ .type = "whiteface:refused", .reason = if (self.whiteface_holder != null) "someone else holds the whiteface" else "wrong whiteface token" });
         self.sendScreen(conn);
+        var history: [transcript.MAX_HISTORY]transcript.Entry = undefined;
+        const entries = self.tail.entries(&history);
+        if (entries.len > 0) self.sendJson(conn, .{ .type = "transcript:history", .entries = entries });
         self.sendRoster();
     }
 
@@ -898,9 +943,9 @@ pub const Server = struct {
         if (eql(u8, cmd, "status")) {
             const bozos = self.roster() catch return self.replyError(reply, "out of memory");
             defer self.gpa.free(bozos);
-            const url = std.fmt.allocPrint(self.gpa, "http://{s}:{d}/?t={s}", .{ self.cfg.bind, self.cfg.port, self.cfg.token }) catch return;
+            const url = std.fmt.allocPrint(self.gpa, "http://{s}:{d}/?t={s}", .{ self.cfg.bind, self.cfg.port, self.token }) catch return;
             defer self.gpa.free(url);
-            const wf = std.fmt.allocPrint(self.gpa, "{s}&w={s}", .{ url, self.cfg.whiteface }) catch return;
+            const wf = std.fmt.allocPrint(self.gpa, "{s}&w={s}", .{ url, self.wf_token }) catch return;
             defer self.gpa.free(wf);
             return self.replyJson(reply, .{ .ok = true, .session = self.cfg.session, .mode = self.policy.mode, .outboxMode = self.outbox.mode, .bozos = bozos, .pending = self.policy.list(), .outbox = self.outbox.list(), .url = url, .whitefaceUrl = wf });
         }
@@ -990,7 +1035,35 @@ pub const Server = struct {
             return self.replyJson(reply, .{ .ok = true, .trusted = .{ .id = &conn.id, .name = conn.name, .mode = m } });
         }
         if (eql(u8, cmd, "stop")) return self.replyJson(reply, .{ .ok = true, .stopping = true });
+        if (eql(u8, cmd, "rotate")) return self.rotate(reply);
         self.replyErrorFmt(reply, "unknown command: {s}", .{cmd});
+    }
+
+    // The link is the whole credential, so taking one back means changing what
+    // is behind it: everyone is put out first, then both tokens change.
+    fn rotate(self: *Server, reply: *std.ArrayList(u8)) void {
+        for (self.conns.items) |conn| {
+            if (!conn.upgraded or conn.dead) continue;
+            self.sendJson(conn, .{ .type = "bye", .text = "the host reset the link - ask them for the new one" });
+            self.closeConn(conn);
+        }
+        const token = sys.randomHex(16);
+        const wf = sys.randomHex(16);
+        const new_token = self.gpa.dupe(u8, &token) catch return self.replyError(reply, "out of memory");
+        const new_wf = self.gpa.dupe(u8, &wf) catch {
+            self.gpa.free(new_token);
+            return self.replyError(reply, "out of memory");
+        };
+        self.gpa.free(self.token);
+        self.gpa.free(self.wf_token);
+        self.token = new_token;
+        self.wf_token = new_wf;
+        self.writeMeta() catch {};
+        const url = std.fmt.allocPrint(self.gpa, "http://{s}:{d}/?t={s}", .{ self.cfg.bind, self.cfg.port, self.token }) catch return;
+        defer self.gpa.free(url);
+        const wf_url = std.fmt.allocPrint(self.gpa, "{s}&w={s}", .{ url, self.wf_token }) catch return;
+        defer self.gpa.free(wf_url);
+        self.replyJson(reply, .{ .ok = true, .meta = .{ .session = self.cfg.session, .pid = c.getpid(), .port = self.cfg.port, .token = self.token, .url = url, .whitefaceUrl = wf_url } });
     }
 
     fn replyErrorFmt(self: *Server, reply: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) void {
