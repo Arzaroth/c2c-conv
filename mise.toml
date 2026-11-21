@@ -41,6 +41,20 @@ description = "Run the whole suite"
 depends = ["build"]
 run = 'node --test "{{config_root}}/dist/test/*.test.js"'
 
+# The Zig server embeds the client vite built, so it builds after it.
+[tasks."zig:build"]
+description = "Build the Zig server (zig/zig-out/bin/c2c) with the client embedded"
+depends = ["build"]
+run = 'cd "{{config_root}}/zig" && zig build'
+
+[tasks."zig:test"]
+description = "The Zig unit tests, then the conformance suite against the Zig binary"
+depends = ["zig:build"]
+run = [
+  'cd "{{config_root}}/zig" && zig build test',
+  'C2C_SERVER="{{config_root}}/zig/zig-out/bin/c2c" node --test "{{config_root}}/dist/test/conformance.test.js"',
+]
+
 [tasks.conformance]
 description = "The server contract suite; C2C_SERVER=<binary> runs it against another server"
 depends = ["build"]
