@@ -8,8 +8,9 @@ every other architecture doc describes the TS server.
 
 ## Build
 
-`cd zig && mise x -- zig build` makes `zig/zig-out/bin/c2c`; `zig build test`
-runs the unit tests. zig 0.17.1 is pinned in `mise.toml`. libghostty-vt is
+`mise run zig:build` builds the client with vite, then `zig/zig-out/bin/c2c`
+with the client embedded; `mise run zig:test` runs the Zig unit tests and the
+conformance suite against that binary. zig 0.17.1 is pinned in `mise.toml`. libghostty-vt is
 pinned to the `vt-1.0.1` tag by hash in `zig/build.zig.zon`, and the libc
 headers come in through one translate-c module (`zig/src/c.h`).
 
@@ -29,13 +30,14 @@ connection is dropped.
 
 | File | What it holds |
 |---|---|
-| `screen.zig` | `classifyScreen` / `readPromptBox` over libghostty cells; faint cells are a suggestion, not a draft. |
+| `screen.zig` | `classifyScreen` / `readPromptBox` over libghostty cells (faint cells are a suggestion, not a draft), and `mirror`, the visible screen as VT from libghostty's formatter. |
 | `keys.zig` | Named keys encoded against the terminal's modes (kitty, cursor-key application). |
 | `policy.zig` | The gate, as `src/policy.ts`. |
 | `outbox.zig` | The queue. The loop drives it with `next()` and `finish()` instead of an async pump. |
 | `lane.zig` | The f2f lane. No path to the pane. |
 | `ws.zig` | RFC 6455 framing and the 1MB cap, as `src/ws.ts`. |
 | `server.zig` | The loop, HTTP upgrade, the bozo protocol, the control dispatcher, delivery. |
+| `web.zig` | The embedded client. `build.zig` walks `dist/web` and generates the `@embedFile` table, since vite hashes asset names. |
 | `cli.zig` | `host`, `ctl`, `stop`, with the TS CLI's flags. |
 | `sys.zig`, `clock.zig`, `pty.zig` | libc plumbing. |
 | `spike.zig` | `c2c spike`: the pane spike's scripted driver, kept for poking at a real claude. |
@@ -56,15 +58,20 @@ A hold is retried every 400ms and its reason sits on the `outbox` entry.
 Unlike the TS drain mode, which waited up to 15s for a prompt before naming a
 block, the reason shows up on the first attempt.
 
+## Serving the client
+
+A plain GET is answered from the embedded table and nothing else: only names
+it holds can be served, so there is no filesystem path to contain, which is
+what `src/transport/local.ts` approximates by stripping `../`. Same no-cache
+headers. A binary built before `dist/web` existed embeds nothing and answers
+with how to build it.
+
 ## Not ported yet
 
 What the TS server does that this one does not, roughly in the order it
 should land:
 
-- the `screen` snapshot on hoink and `refresh` (the web mirror needs it),
-  the roster, presence and typing
-- serving `web/` (embedded) on plain GET
-- `through` mode, `rotate`, `name`, `scrollback`, the transcript tail
+- `through` mode, `rotate`, `scrollback`, the transcript tail
 - the ledger (SQLite amalgamation, 0019) and `c2c log`
 - the snapshot and resurrection (0018)
 - `--tunnel` and the bigtop uplink, and the bigtop itself
