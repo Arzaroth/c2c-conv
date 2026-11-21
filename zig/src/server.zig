@@ -44,9 +44,52 @@ const Conn = struct {
     name: []u8 = &.{},
     hoinked: bool = false,
     whiteface: bool = false,
+    idle: bool = false,
+    since: i64 = 0,
+    typing_at: i64 = 0,
     closing: bool = false,
     dead: bool = false,
 };
+
+const TYPING_MS = 2000;
+const F2F_GREETING = 50;
+
+const WHITEFACE_COMMANDS = [_][]const u8{
+    "list",    "mode",       "approve", "deny", "approve-next", "deny-next", "approve-all", "deny-all",
+    "outbox",  "cancel",     "cancel-all", "bump", "who", "trust", "kick",
+};
+
+fn isWhitefaceCommand(kind: []const u8) bool {
+    for (WHITEFACE_COMMANDS) |cmd| if (std.mem.eql(u8, cmd, kind)) return true;
+    return false;
+}
+
+const RosterEntry = struct {
+    id: []const u8,
+    name: []const u8,
+    mode: policy.Mode,
+    trusted: bool,
+    whiteface: bool,
+    idle: bool,
+    since: i64,
+    via: []const u8 = "local",
+};
+
+// As the TS ringmaster cut it: 40 UTF-16 units, then only word characters,
+// spaces, dots and dashes.
+fn cleanName(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var units: usize = 0;
+    var it = (std.unicode.Utf8View.init(raw) catch return gpa.dupe(u8, "bozo")).iterator();
+    while (it.nextCodepoint()) |cp| {
+        units += if (cp >= 0x10000) 2 else 1;
+        if (units > 40) break;
+        if (cp < 128 and (std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_' or cp == ' ' or cp == '.' or cp == '-')) try out.append(gpa, @intCast(cp));
+    }
+    if (out.items.len == 0) try out.appendSlice(gpa, "bozo");
+    return out.toOwnedSlice(gpa);
+}
 
 const Ctl = struct {
     fd: c_int,
@@ -397,9 +440,13 @@ pub const Server = struct {
                 for (self.conns.items) |conn| {
                     if (conn.hoinked) self.sendJson(conn, .{ .type = "policy:mode", .mode = self.policy.modeFor(&conn.id) });
                 }
+                self.sendRoster();
             },
-            .trust => |t| for (self.conns.items) |conn| {
-                if (conn.hoinked and std.mem.eql(u8, &conn.id, t.bozo)) self.sendJson(conn, .{ .type = "policy:mode", .mode = self.policy.modeFor(&conn.id) });
+            .trust => |t| {
+                for (self.conns.items) |conn| {
+                    if (conn.hoinked and std.mem.eql(u8, &conn.id, t.bozo)) self.sendJson(conn, .{ .type = "policy:mode", .mode = self.policy.modeFor(&conn.id) });
+                }
+                self.sendRoster();
             },
         }
     }
@@ -547,31 +594,57 @@ pub const Server = struct {
             const body = str(obj, "text") orelse return;
             const msg = (self.lane.say(conn.name, body, false, clock.wallMs()) catch return) orelse return;
             self.broadcastJson(.{ .type = "f2f", .msg = msg, .nonce = str(obj, "nonce") });
-        } else if (conn.whiteface) {
+        } else if (std.mem.eql(u8, kind, "name")) {
+            const raw = str(obj, "name") orelse return;
+            const owned = cleanName(self.gpa, raw) catch return;
+            self.gpa.free(conn.name);
+            conn.name = owned;
+            self.sendJson(conn, .{ .type = "named", .name = conn.name });
+            self.sendRoster();
+        } else if (std.mem.eql(u8, kind, "here")) {
+            const idle = if (obj.get("idle")) |v| v == .bool and v.bool else false;
+            if (idle != conn.idle) {
+                conn.idle = idle;
+                self.sendRoster();
+            }
+        } else if (std.mem.eql(u8, kind, "typing")) {
+            const now = clock.monoMs();
+            if (conn.typing_at != 0 and now - conn.typing_at < TYPING_MS) return;
+            conn.typing_at = now;
+            for (self.conns.items) |other| {
+                if (other != conn and other.hoinked) self.sendJson(other, .{ .type = "typing", .bozo = &conn.id, .name = conn.name });
+            }
+        } else if (std.mem.eql(u8, kind, "refresh")) {
+            self.sendScreen(conn);
+        } else if (isWhitefaceCommand(kind)) {
             var reply: std.ArrayList(u8) = .empty;
             defer reply.deinit(self.gpa);
-            self.control(obj, kind, &reply);
-            if (reply.items.len > 0) {
-                const framed = std.fmt.allocPrint(self.gpa, "{{\"type\":\"control\",\"reply\":{s}}}", .{reply.items}) catch return;
-                defer self.gpa.free(framed);
-                self.sendFrame(conn, .text, framed);
-            }
+            if (conn.whiteface) self.control(obj, kind, &reply) else self.replyError(&reply, "not the whiteface");
+            if (reply.items.len < 2 or reply.items[0] != '{') return;
+            const framed = std.fmt.allocPrint(self.gpa, "{{\"type\":\"control\",\"cmd\":\"{s}\",{s}", .{ kind, reply.items[1..] }) catch return;
+            defer self.gpa.free(framed);
+            self.sendFrame(conn, .text, framed);
         }
     }
 
     fn hoink(self: *Server, conn: *Conn, name: ?[]const u8, whiteface: ?[]const u8) void {
-        const wanted = std.mem.trim(u8, name orelse "", " \t\r\n");
-        const clipped = if (wanted.len == 0) "bozo" else wanted[0..@min(wanted.len, 32)];
-        const owned = self.gpa.dupe(u8, clipped) catch return;
-        self.gpa.free(conn.name);
-        conn.name = owned;
+        if (name) |raw| {
+            const owned = cleanName(self.gpa, raw) catch return;
+            self.gpa.free(conn.name);
+            conn.name = owned;
+        } else if (conn.name.len == 0) {
+            conn.name = self.gpa.dupe(u8, "bozo") catch return;
+        }
+        var refused = false;
         if (whiteface) |wf| {
             if (sys.timingSafeEql(wf, self.cfg.whiteface) and (self.whiteface_holder == null or self.whiteface_holder == conn)) {
                 conn.whiteface = true;
                 self.whiteface_holder = conn;
-            } else self.sendJson(conn, .{ .type = "whiteface:refused", .reason = "the whiteface is taken, or the link is wrong" });
+            } else refused = true;
         }
+        if (!conn.hoinked) conn.since = clock.wallMs();
         conn.hoinked = true;
+        const lane = self.lane.history();
         self.sendJson(conn, .{
             .type = "hoink",
             .mode = self.policy.modeFor(&conn.id),
@@ -584,8 +657,40 @@ pub const Server = struct {
             .pending = if (conn.whiteface) self.policy.list() else null,
             .outbox = self.outbox.list(),
             .outboxMode = self.outbox.mode,
-            .f2f = self.lane.history(),
+            .f2f = lane[lane.len -| F2F_GREETING ..],
         });
+        if (refused) self.sendJson(conn, .{ .type = "whiteface:refused", .reason = if (self.whiteface_holder != null) "someone else holds the whiteface" else "wrong whiteface token" });
+        self.sendScreen(conn);
+        self.sendRoster();
+    }
+
+    fn sendScreen(self: *Server, conn: *Conn) void {
+        const m = screen.mirror(self.gpa, &self.term) catch return;
+        defer self.gpa.free(m.data);
+        self.sendJson(conn, .{ .type = "screen", .data = m.data, .cursor = .{ .x = m.x, .y = m.y } });
+    }
+
+    fn roster(self: *Server) ![]RosterEntry {
+        var list: std.ArrayList(RosterEntry) = .empty;
+        for (self.conns.items) |conn| {
+            if (!conn.hoinked or conn.dead) continue;
+            try list.append(self.gpa, .{
+                .id = &conn.id,
+                .name = conn.name,
+                .mode = self.policy.modeFor(&conn.id),
+                .trusted = self.policy.trustedMode(&conn.id) != null,
+                .whiteface = self.whiteface_holder == conn,
+                .idle = conn.idle,
+                .since = conn.since,
+            });
+        }
+        return list.toOwnedSlice(self.gpa);
+    }
+
+    fn sendRoster(self: *Server) void {
+        const bozos = self.roster() catch return;
+        defer self.gpa.free(bozos);
+        self.broadcastJson(.{ .type = "roster", .mode = self.policy.mode, .bozos = bozos });
     }
 
     fn sendJson(self: *Server, conn: *Conn, value: anytype) void {
@@ -641,6 +746,7 @@ pub const Server = struct {
         _ = c.close(conn.fd);
         if (self.whiteface_holder == conn) self.whiteface_holder = null;
         self.policy.forget(&conn.id);
+        if (conn.hoinked) self.sendRoster();
     }
 
     fn freeConn(self: *Server, conn: *Conn) void {
@@ -761,31 +867,45 @@ pub const Server = struct {
         self.replyJson(reply, .{ .ok = false, .@"error" = message });
     }
 
-    // The commands both the CLI and the whiteface can send. Gate decisions are
-    // made here, never in a client.
+    // The commands both the CLI and the whiteface can send, with the replies the
+    // TS dispatcher gave. Gate decisions are made here, never in a client.
     fn control(self: *Server, obj: std.json.ObjectMap, cmd: []const u8, reply: *std.ArrayList(u8)) void {
         const eql = std.mem.eql;
-        if (eql(u8, cmd, "status") or eql(u8, cmd, "who")) {
-            return self.replyJson(reply, .{ .ok = true, .session = self.cfg.session, .mode = self.policy.mode, .state = self.state, .bozos = self.bozoCount(), .pending = self.policy.list(), .outbox = self.outbox.list() });
+        if (eql(u8, cmd, "status")) {
+            const bozos = self.roster() catch return self.replyError(reply, "out of memory");
+            defer self.gpa.free(bozos);
+            const url = std.fmt.allocPrint(self.gpa, "http://{s}:{d}/?t={s}", .{ self.cfg.bind, self.cfg.port, self.cfg.token }) catch return;
+            defer self.gpa.free(url);
+            const wf = std.fmt.allocPrint(self.gpa, "{s}&w={s}", .{ url, self.cfg.whiteface }) catch return;
+            defer self.gpa.free(wf);
+            return self.replyJson(reply, .{ .ok = true, .session = self.cfg.session, .mode = self.policy.mode, .outboxMode = self.outbox.mode, .bozos = bozos, .pending = self.policy.list(), .outbox = self.outbox.list(), .url = url, .whitefaceUrl = wf });
+        }
+        if (eql(u8, cmd, "who")) {
+            const bozos = self.roster() catch return self.replyError(reply, "out of memory");
+            defer self.gpa.free(bozos);
+            return self.replyJson(reply, .{ .ok = true, .mode = self.policy.mode, .bozos = bozos });
         }
         if (eql(u8, cmd, "list")) return self.replyJson(reply, .{ .ok = true, .pending = self.policy.list() });
-        if (eql(u8, cmd, "outbox")) return self.replyJson(reply, .{ .ok = true, .entries = self.outbox.list(), .mode = self.outbox.mode });
-        if (eql(u8, cmd, "approve") or eql(u8, cmd, "deny")) {
-            const id = idOf(obj) orelse return self.replyError(reply, "which id?");
-            const entry = (if (eql(u8, cmd, "approve")) self.policy.approve(id) else self.policy.deny(id)) orelse
-                return self.replyError(reply, "nothing pending with that id");
-            defer self.policy.freePending(entry);
-            if (eql(u8, cmd, "approve")) _ = self.outbox.add(entry.text, entry.bozo) catch null;
-            return self.replyJson(reply, .{ .ok = true, .id = entry.id, .text = entry.text });
+        if (eql(u8, cmd, "outbox")) return self.replyJson(reply, .{ .ok = true, .outbox = self.outbox.list() });
+        if (eql(u8, cmd, "mode")) {
+            const want = str(obj, "mode") orelse return self.replyError(reply, "which mode?");
+            const next = if (eql(u8, want, "toggle")) (if (self.policy.mode == .gallery) "yolo" else "gallery") else want;
+            const mode = self.policy.setMode(next) catch return self.replyErrorFmt(reply, "unknown mode: {s}", .{want});
+            return self.replyJson(reply, .{ .ok = true, .mode = mode });
         }
-        if (eql(u8, cmd, "approve-next") or eql(u8, cmd, "deny-next")) {
-            const list = self.policy.list();
-            if (list.len == 0) return self.replyError(reply, "nothing pending");
-            const id = list[0].id;
-            const entry = (if (eql(u8, cmd, "approve-next")) self.policy.approve(id) else self.policy.deny(id)).?;
+        if (eql(u8, cmd, "approve") or eql(u8, cmd, "deny") or eql(u8, cmd, "approve-next") or eql(u8, cmd, "deny-next")) {
+            const approving = eql(u8, cmd, "approve") or eql(u8, cmd, "approve-next");
+            const id = if (eql(u8, cmd, "approve") or eql(u8, cmd, "deny"))
+                idOf(obj) orelse return self.replyError(reply, "which id?")
+            else if (self.policy.list().len > 0) self.policy.list()[0].id else return self.replyJson(reply, .{ .ok = true, .pending = 0 });
+            const entry = (if (approving) self.policy.approve(id) else self.policy.deny(id)) orelse
+                return self.replyErrorFmt(reply, "no pending message {d}", .{id});
             defer self.policy.freePending(entry);
-            if (eql(u8, cmd, "approve-next")) _ = self.outbox.add(entry.text, entry.bozo) catch null;
-            return self.replyJson(reply, .{ .ok = true, .id = entry.id, .text = entry.text });
+            if (approving) {
+                _ = self.outbox.add(entry.text, entry.bozo) catch null;
+                return self.replyJson(reply, .{ .ok = true, .approved = entry });
+            }
+            return self.replyJson(reply, .{ .ok = true, .denied = entry });
         }
         if (eql(u8, cmd, "approve-all") or eql(u8, cmd, "deny-all")) {
             const approving = eql(u8, cmd, "approve-all");
@@ -794,55 +914,76 @@ pub const Server = struct {
                 for (all) |e| self.policy.freePending(e);
                 self.gpa.free(all);
             }
-            if (approving) for (all) |e| {
-                _ = self.outbox.add(e.text, e.bozo) catch null;
-            };
-            return self.replyJson(reply, .{ .ok = true, .count = all.len });
+            if (approving) {
+                for (all) |e| _ = self.outbox.add(e.text, e.bozo) catch null;
+                return self.replyJson(reply, .{ .ok = true, .approved = all });
+            }
+            return self.replyJson(reply, .{ .ok = true, .denied = all });
         }
-        if (eql(u8, cmd, "mode")) {
-            const want = str(obj, "mode") orelse return self.replyError(reply, "which mode?");
-            const next = if (eql(u8, want, "toggle"))
-                (if (self.policy.mode == .gallery) "yolo" else "gallery")
-            else
-                want;
-            const mode = self.policy.setMode(next) catch return self.replyError(reply, "unknown mode");
-            return self.replyJson(reply, .{ .ok = true, .mode = mode });
+        if (eql(u8, cmd, "cancel")) {
+            const id = idOf(obj) orelse return self.replyError(reply, "which id?");
+            const e = self.outbox.cancel(id) catch |err| return self.outboxError(reply, err, id);
+            defer self.outbox.release(e);
+            return self.replyJson(reply, .{ .ok = true, .cancelled = e });
+        }
+        if (eql(u8, cmd, "bump")) {
+            const id = idOf(obj) orelse return self.replyError(reply, "which id?");
+            self.outbox.bump(id) catch |err| return self.outboxError(reply, err, id);
+            for (self.outbox.list()) |e| if (e.id == id) return self.replyJson(reply, .{ .ok = true, .bumped = e });
+            return self.replyJson(reply, .{ .ok = true });
+        }
+        if (eql(u8, cmd, "cancel-all")) {
+            var dropping: std.ArrayList(outbox.Entry) = .empty;
+            defer dropping.deinit(self.gpa);
+            for (self.outbox.list()) |e| if (e.state != .sending) dropping.append(self.gpa, e) catch {};
+            self.replyJson(reply, .{ .ok = true, .cancelled = dropping.items });
+            _ = self.outbox.cancelAll();
+            return;
+        }
+        if (eql(u8, cmd, "say")) {
+            const body = str(obj, "text") orelse "";
+            const msg = (self.lane.say("host", body, true, clock.wallMs()) catch null) orelse return self.replyError(reply, "nothing to say");
+            self.broadcastJson(.{ .type = "f2f", .msg = msg });
+            return self.replyJson(reply, .{ .ok = true, .said = msg });
+        }
+        if (eql(u8, cmd, "kick")) {
+            const who = str(obj, "who") orelse return self.replyError(reply, "who?");
+            const conn = self.pick(who, reply) orelse return;
+            self.replyJson(reply, .{ .ok = true, .kicked = .{ .id = &conn.id, .name = conn.name } });
+            self.sendJson(conn, .{ .type = "bye", .text = "the host closed your connection" });
+            self.closeConn(conn);
+            return;
         }
         if (eql(u8, cmd, "trust")) {
             const who = str(obj, "who") orelse return self.replyError(reply, "who?");
             const mode = str(obj, "mode") orelse return self.replyError(reply, "which mode?");
-            const conn = self.findBozo(who) orelse return self.replyError(reply, "no such bozo, or the name is shared");
-            if (eql(u8, mode, "default")) {
+            const conn = self.pick(who, reply) orelse return;
+            if (eql(u8, mode, "default") or eql(u8, mode, "clear")) {
                 _ = self.policy.untrust(&conn.id);
-                return self.replyJson(reply, .{ .ok = true });
+                return self.replyJson(reply, .{ .ok = true, .trusted = .{ .id = &conn.id, .name = conn.name } });
             }
-            _ = self.policy.trust(&conn.id, mode) catch return self.replyError(reply, "unknown mode");
-            return self.replyJson(reply, .{ .ok = true });
+            const m = self.policy.trust(&conn.id, mode) catch return self.replyErrorFmt(reply, "unknown mode: {s}", .{mode});
+            return self.replyJson(reply, .{ .ok = true, .trusted = .{ .id = &conn.id, .name = conn.name, .mode = m } });
         }
-        if (eql(u8, cmd, "kick")) {
-            const who = str(obj, "who") orelse return self.replyError(reply, "who?");
-            const conn = self.findBozo(who) orelse return self.replyError(reply, "no such bozo, or the name is shared");
-            self.sendJson(conn, .{ .type = "bye", .text = "the host showed you out" });
-            self.closeConn(conn);
-            return self.replyJson(reply, .{ .ok = true });
-        }
-        if (eql(u8, cmd, "say")) {
-            const body = str(obj, "text") orelse return self.replyError(reply, "say what?");
-            const msg = (self.lane.say("host", body, true, clock.wallMs()) catch null) orelse return self.replyError(reply, "nothing to say");
-            self.broadcastJson(.{ .type = "f2f", .msg = msg });
-            return self.replyJson(reply, .{ .ok = true });
-        }
-        if (eql(u8, cmd, "cancel") or eql(u8, cmd, "bump")) {
-            const id = idOf(obj) orelse return self.replyError(reply, "which id?");
-            if (eql(u8, cmd, "cancel")) {
-                const e = self.outbox.cancel(id) catch |err| return self.replyError(reply, if (err == error.Sending) "already going in" else "nothing in the outbox with that id");
-                self.outbox.release(e);
-            } else self.outbox.bump(id) catch |err| return self.replyError(reply, if (err == error.Sending) "already going in" else "nothing in the outbox with that id");
-            return self.replyJson(reply, .{ .ok = true });
-        }
-        if (eql(u8, cmd, "cancel-all")) return self.replyJson(reply, .{ .ok = true, .count = self.outbox.cancelAll() });
-        if (eql(u8, cmd, "stop")) return self.replyJson(reply, .{ .ok = true });
-        self.replyError(reply, "unknown command");
+        if (eql(u8, cmd, "stop")) return self.replyJson(reply, .{ .ok = true, .stopping = true });
+        self.replyErrorFmt(reply, "unknown command: {s}", .{cmd});
+    }
+
+    fn replyErrorFmt(self: *Server, reply: *std.ArrayList(u8), comptime fmt: []const u8, args: anytype) void {
+        var buf: [256]u8 = undefined;
+        self.replyError(reply, std.fmt.bufPrint(&buf, fmt, args) catch "error");
+    }
+
+    fn outboxError(self: *Server, reply: *std.ArrayList(u8), err: outbox.Outbox.CancelError, id: u32) void {
+        if (err == error.Sending) return self.replyErrorFmt(reply, "o{d} is already going in", .{id});
+        self.replyErrorFmt(reply, "nothing in the outbox with id {d}", .{id});
+    }
+
+    fn pick(self: *Server, who: []const u8, reply: *std.ArrayList(u8)) ?*Conn {
+        return self.findBozo(who) orelse {
+            self.replyErrorFmt(reply, "no single bozo matches {s}", .{who});
+            return null;
+        };
     }
 
     fn findBozo(self: *Server, who: []const u8) ?*Conn {
