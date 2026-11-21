@@ -30,8 +30,17 @@ and no prefix keys any more, and `c2c` is now a binary built by
 - A held message names its reason on the first attempt; the drain outbox used
   to wait up to 15s before saying why.
 - `c2c bigtop` is the same binary, with the client embedded: deploying one is
-  copying a file. The container is built in three stages and carries no tmux
-  and no source.
+  copying a file, and it takes `-p` as well as `--port`. The container is
+  built in three stages and carries no tmux and no source.
+- **The invite says how to get in.** `c2c host`, `c2c invite` and
+  `c2c restart` print every way a bozo can reach the session: the tunnel and
+  bigtop links, an ssh forward to copy, LAN and tailnet addresses on a
+  `0.0.0.0` bind, a rebind hint when tailscale is up, then the whiteface link.
+  `c2c host` adds the outbox mode, how to `c2c say`, the yolo and wide-bind
+  warnings, and a note when claude opens on a dialog.
+- No message is released into a full outbox: `approve` and `approve-next` say
+  the outbox is full and leave it held, and `approve-all` releases what fits,
+  replying with how many stay pending.
 
 ### Added
 
@@ -39,7 +48,8 @@ and no prefix keys any more, and `c2c` is now a binary built by
   capability and pushes lane lines from others, claude's replies and dialogs
   as they happen, coalesced to one notification every 2s. Off with
   `--no-push`. An agent used to hear of them only when it thought to ask.
-- zavatta can join over `wss`, through a tunnel or bigtop link.
+- zavatta can join over `wss`, through a tunnel or bigtop link, and `--url`
+  takes a raw bigtop `wss://host/bozo?room=R&t=T` as well as a browser link.
 - `c2c invite` prints the whiteface link too, and `c2c attach` says what
   replaced it.
 
@@ -50,7 +60,23 @@ and no prefix keys any more, and `c2c` is now a binary built by
   encoding could arrive as text.
 - Keys and deliveries wait for the pane to stop drawing first: claude draws
   its trust dialog before it reads input, and a key sent in that window was
-  dropped, leaving Enter on `No, exit`.
+  dropped, leaving Enter on `No, exit`. The wait is bounded (3s for a
+  message, 1s for keys) so an animation cannot hold either, and at most 32
+  keys queue for it.
+- Control characters are stripped from bozo text. It reaches the pane as raw
+  bytes, and under the kitty protocol `ESC[13u` is Enter, so a message, even
+  an approved one, could carry keystrokes.
+- History works for a session hosted from a directory with a dot in its path,
+  a worktree included: the transcript's project directory is now named as
+  Claude Code names it.
+- Hosted from inside a Claude Code session, claude no longer takes itself for
+  a child of it, which turned off its transcript: no history, no reply waits,
+  no resume.
+- `c2c host` refuses a bad `--mode` or `--outbox`, a short `--token`, a busy
+  port and a `--bind` that is not an IPv4 address before it forks, each with
+  a sentence. A busy port used to fail in the forked server, with only its log
+  to say why.
+- `ledger.sqlite` is created 0600 instead of under the umask.
 
 ### Removed
 

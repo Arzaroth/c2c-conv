@@ -37,19 +37,24 @@ not.
 
 The outbox is the only writer of text to the pane. Nothing writes text to the
 PTY outside the delivery steps in `server.zig` (`attempt`, `deliver`), which
-wait for a prompt, wait until the pane has printed nothing for 300ms, refuse to
-type over a draft, and settle after each send. An approved message once arrived
+wait for a prompt, wait until the pane has printed nothing for 300ms (3s at
+most, or an animating UI would hold the outbox for good), refuse to type over a
+draft, and settle after each send. An approved message once arrived
 while the workspace-trust dialog was up; its trailing Enter picked `No, exit`
 and killed the session. The pane spike hit the same dialog from the other side:
 claude draws it before it reads input, so a Down sent at once was dropped and
-the next Enter picked `No, exit` again. That is what the quiet wait is for. A
+the next Enter picked `No, exit` again. That is what the quiet wait is for, and
+why keys queue behind it too (1s at most, 32 waiting). A
 cleared message is never dropped for being busy: it waits with its reason on its
 outbox entry. Only a dead pane, a failed write or a full outbox loses one,
 loudly (`zig/src/outbox.zig` tests, `test/conformance.test.ts`).
 
 Bozo text goes to the PTY as bytes and is never read as a key name; keys are
-only the names in `ALLOWED_KEYS`, encoded by `zig/src/keys.zig`. Newlines are
-collapsed by `normalize()` before anything is queued.
+only the names in `ALLOWED_KEYS`, encoded by `zig/src/keys.zig`. `normalize()`
+collapses newlines and drops every control character before anything is
+queued: under the kitty protocol `ESC[13u` is Enter, so a message the host
+approved could otherwise carry keystrokes it never showed. A message is never
+released into a full outbox: approving one is refused and it stays held.
 
 ## Reading the pane
 
