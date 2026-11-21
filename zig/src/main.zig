@@ -7,6 +7,7 @@ test {
     _ = @import("outbox.zig");
     _ = @import("ws.zig");
     _ = @import("sys.zig");
+    _ = @import("lane.zig");
 }
 
 pub fn main(init: std.process.Init) !void {
