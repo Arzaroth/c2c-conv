@@ -346,3 +346,28 @@ scenario('stop leaves nothing to restart', {}, async (s) => {
   await s.cli('stop', '--session', s.name)
   await assert.rejects(s.cli('restart', '--session', s.name))
 })
+
+scenario('a bozo reaches the session through a bigtop', { bigtop: true, yolo: true }, async (s) => {
+  const alice = await Bozo.connect(s.bigtopUrl(), 'alice')
+  await alice.ready()
+  const roster = await alice.waitFor((m) => m.type === 'roster' && m.bozos.some((b: any) => b.name === 'alice'))
+  assert.equal(roster.bozos.find((b: any) => b.name === 'alice').via, 'bigtop')
+  await alice.waitFor((m) => m.type === 'screen')
+  alice.send({ type: 'submit', text: 'over the bigtop' })
+  assert.deepEqual(await s.waitSubmitted('over the bigtop'), ['over the bigtop'])
+  alice.close()
+})
+
+scenario('the bigtop refuses a wrong token, a bad room and a second host', { bigtop: true }, async (s) => {
+  await assert.rejects(Bozo.open(s.bigtopUrl('not-the-token-at-all')))
+  await assert.rejects(Bozo.open(s.bigtopUrl(s.token, '../etc')))
+  await assert.rejects(Bozo.open(s.bigtopUrl(s.token, 'nobody-hosts-this')))
+  await assert.rejects(Bozo.open(s.uplinkUrl(s.token)), 'the room already has a host')
+  await assert.rejects(Bozo.open(s.uplinkUrl('short')))
+  const health: any = await (await fetch(s.bigtopHttp("/healthz"))).json()
+  assert.equal(health.ok, true)
+  assert.equal(health.rooms, 1)
+  const page = await fetch(s.bigtopHttp(`/r/${s.room}`))
+  assert.equal(page.status, 200)
+  assert.match(await page.text(), /<html/i)
+})

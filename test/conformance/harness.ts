@@ -1,7 +1,7 @@
 // Drives a c2c server from outside, through the CLI, the websocket and the state
 // dir only, so the same suite runs against the TS server and the Zig binary.
 // C2C_SERVER names the binary to test; unset, it is dist/src/cli.js.
-import { execFile, execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
 import { appendFile, mkdtemp, readFile, rm, writeFile, mkdir, chmod } from 'node:fs/promises'
 import { createServer, type AddressInfo } from 'node:net'
 import { join } from 'node:path'
@@ -12,6 +12,9 @@ import { PROJECT_ROOT } from '../../src/root.js'
 const run = promisify(execFile)
 
 export const SERVER = process.env.C2C_SERVER || null
+// The bigtop under test, which defaults to the server's: C2C_BIGTOP (a binary,
+// or "ts") lets one half of a pair be checked against the other.
+const BIGTOP = process.env.C2C_BIGTOP === 'ts' ? null : process.env.C2C_BIGTOP || SERVER
 const CLI = join(PROJECT_ROOT, 'dist', 'src', 'cli.js')
 const FAKE = join(PROJECT_ROOT, 'dist', 'test', 'conformance', 'fake-claude.js')
 
@@ -52,6 +55,7 @@ async function until<T>(what: string, ms: number, probe: () => T | undefined | P
 let sessions = 0
 
 export interface StartOptions {
+  bigtop?: boolean
   yolo?: boolean
   outbox?: 'drain' | 'through'
   claudeArgs?: string[]
@@ -66,6 +70,9 @@ export class Session {
   #port = 0
   #env: NodeJS.ProcessEnv = {}
   #bozos: Bozo[] = []
+  #bigtop: ChildProcess | null = null
+  #bigtopPort = 0
+  readonly room = `room${process.pid}x${sessions}`
 
   static async start(opts: StartOptions = {}): Promise<Session> {
     const session = new Session()
@@ -73,7 +80,7 @@ export class Session {
     return session
   }
 
-  async #start({ yolo = false, outbox, claudeArgs = [] }: StartOptions): Promise<void> {
+  async #start({ yolo = false, outbox, claudeArgs = [], bigtop = false }: StartOptions): Promise<void> {
     this.#root = await mkdtemp('/tmp/c2c-')
     const home = join(this.#root, 'home')
     const bin = join(this.#root, 'bin')
@@ -95,9 +102,23 @@ export class Session {
       FAKE_CLAUDE_CTL: this.#ctl,
     }
     this.#port = await freePort()
+    const via: string[] = []
+    if (bigtop) {
+      this.#bigtopPort = await freePort()
+      const [cmd, argv] = BIGTOP ? [BIGTOP, ['bigtop']] : [process.execPath, [join(PROJECT_ROOT, 'dist', 'bigtop', 'server.js')]]
+      this.#bigtop = spawn(cmd, [...argv, '--port', String(this.#bigtopPort), '--bind', '127.0.0.1'], { stdio: 'ignore', env: this.#env })
+      await until('the bigtop to listen', 10_000, async () => ((await fetch(this.bigtopHttp('/healthz')).catch(() => null))?.ok ? true : undefined))
+      via.push('--bigtop', `ws://127.0.0.1:${this.#bigtopPort}`, '--room', this.room)
+    }
     await this.cli('host', '--no-attach', '--session', this.name, '--port', String(this.#port),
       '--token', this.token, '--cwd', this.#root, ...(yolo ? ['--yolo'] : []),
-      ...(outbox ? ['--outbox', outbox] : []), ...(claudeArgs.length ? ['--', ...claudeArgs] : []))
+      ...(outbox ? ['--outbox', outbox] : []), ...via, ...(claudeArgs.length ? ['--', ...claudeArgs] : []))
+    if (bigtop) {
+      await until('the room to be claimed', 15_000, async () => {
+        const health: any = await (await fetch(this.bigtopHttp("/healthz"))).json()
+        return health.rooms > 0 ? true : undefined
+      })
+    }
   }
 
   get #log(): string {
@@ -116,6 +137,19 @@ export class Session {
 
   ctl(...args: string[]): Promise<string> {
     return this.cli('ctl', ...args, '--session', this.name)
+  }
+
+  bigtopHttp(path: string): string {
+    return `http://127.0.0.1:${this.#bigtopPort}${path}`
+  }
+
+  // A bozo's way in through the bigtop rather than the local port.
+  bigtopUrl(token = this.token, room = this.room): string {
+    return `ws://127.0.0.1:${this.#bigtopPort}/bozo?room=${encodeURIComponent(room)}&t=${encodeURIComponent(token)}`
+  }
+
+  uplinkUrl(token: string, room = this.room): string {
+    return `ws://127.0.0.1:${this.#bigtopPort}/uplink?room=${encodeURIComponent(room)}&t=${encodeURIComponent(token)}`
   }
 
   http(path: string): string {
@@ -185,6 +219,7 @@ export class Session {
     try {
       await this.cli('stop', '--session', this.name)
     } catch {}
+    this.#bigtop?.kill()
     if (!SERVER) {
       try {
         await run('tmux', ['-L', 'c2c', 'kill-server'], { env: this.#env })
