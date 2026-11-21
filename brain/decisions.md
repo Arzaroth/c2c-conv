@@ -8,7 +8,8 @@ bullet under its area.
 
 ### 0001 Keystroke injection into a PTY
 
-Claude runs inside tmux and bozo text arrives through `tmux send-keys`. A spike
+Bozo text reaches claude as keystrokes written to its terminal: through
+`tmux send-keys` until 0016, as a write to the PTY the server owns since. A spike
 against Claude Code 2.1.251 confirmed the injected prompt lands in the transcript
 as `type: user`, `userType: external`, `origin: {kind: "human"}`,
 `promptSource: "typed"`, with no cross-session wrapper: byte-identical to the
@@ -71,6 +72,8 @@ unhandled, because it needs a lock the TUI does not offer.
 
 ## tmux
 
+Historical: these held while claude ran inside tmux, before 0016.
+
 - **An isolated server with no config** (`-L c2c -f /dev/null`): the host's
   `~/.tmux.conf` would otherwise decide what c2c's documented keys do. The
   prefix inside a c2c session is always `C-b`.
@@ -107,8 +110,8 @@ became worth it.
 The websocket server is RFC 6455 on `node:http` upgrades, and the client bundle
 inlines xterm. A built checkout runs with nothing installed and a bozo's browser
 loads nothing from a CDN. Chosen over `ws` and a CDN-hosted xterm for supply
-chain surface and for a bigtop that deploys with no `node_modules`. To be
-superseded by 0019 when the Zig server lands.
+chain surface and for a bigtop that deploys with no `node_modules`. Superseded
+by 0019.
 
 ### 0016 A reserved room is claimed with its own key
 
@@ -151,13 +154,15 @@ which is the fail-safe direction. A pin to `gallery` is worth as much as one to
 
 The MCP server exposes no approve, deny, mode or whiteface tool. An agent that
 could release its own messages would collapse the gate the project is built on.
-Host control stays on the tmux keys and the unix socket, reachable only from the
+Host control stays on the whiteface link and the unix socket (the tmux keys
+before 0017), the socket reachable only from the
 machine.
 
 ### 0011 The f2f lane has no code path to the pane
 
 Not a flag on the submission path: a lane whose implementation never calls
-`tmux.submit`. A flag can be wrong; a missing path cannot.
+the outbox or the PTY (`zig/src/lane.zig`). A flag can be wrong; a missing path
+cannot.
 
 - **Rotate stays off the whiteface.** It mints the new secret, its reply is the
   only place the new link exists, and it would cut the socket that asked.
@@ -175,8 +180,8 @@ the mode where someone else runs commands as you, and a name that says so is
 worth more than a consistent metaphor. Borrowed vocabulary (tmux panes,
 websocket frames, the transcript) is left alone so the code maps onto the tools
 it drives. Old spellings survive as aliases: mode spellings in `ALIASES`
-(`src/policy.ts`) and again in `MODE_ALIASES` (`src/cli.ts`, for `--mode` and
-`ctl mode`), `broker` in `src/cli.ts`.
+(`policy.asMode`, `zig/src/policy.zig`, which `--mode` and `ctl mode` both go
+through) and `broker` in `zig/src/main.zig`.
 
 ### 0013 Pre-1.0, a minor means a checkout breaks
 
@@ -199,8 +204,8 @@ rather than a child, because a quick tunnel's URL cannot be asked for twice, so
 a ringmaster that dies uncleanly leaves a public URL pointing at a dead port
 until `c2c stop`. And the whiteface secret is on disk, at 0600 in the 0700 state
 dir next to the token that is already there. Trust stays out: it is per
-connection by design (0009), and a restart drops every connection. To be
-superseded by 0018 when the Zig server lands.
+connection by design (0009), and a restart drops every connection. Superseded
+by 0018: claude no longer survives the old process.
 
 ### 0015 The ledger uses the SQLite built into node
 
@@ -212,12 +217,14 @@ ships with node 22.13 and later, so the no-dependency rule (0007) holds; it is
 loaded dynamically and the ledger is simply off on an older node, the same
 never-load-bearing stance as the transcript. It sits beside `snapshot.json`
 rather than replacing it: the snapshot is the state a restart needs and is
-removed on stop; the ledger is history and is kept.
+removed on stop; the ledger is history and is kept. Since 0019 the SQLite is
+the vendored amalgamation compiled into the binary, with the same schema and
+file, so a ledger written by either server reads the same.
 
 ## Without tmux
 
-Taken, and in progress on `zig/`: until the port lands, the shipped server is
-still the TS one on tmux, and every doc outside this section describes it.
+Landed: the TS server and tmux are gone, and the conformance suite passed
+against both servers before the TS one was deleted.
 
 ### 0016 A Zig server on libghostty-vt replaces node and tmux
 
@@ -274,8 +281,8 @@ attach caused more incidents than it served. So there is no `c2c attach`, no
 prefix keys, no status line and no `display-message`. The host holds the
 whiteface link, and `c2c ctl` stays for scripts on the machine. An attach
 client of our own (raw stdin, a reserved status row, a prefix intercept) was
-rejected as a downgrade of tmux that nobody would use. When this lands it
-breaks a checkout, so it is a minor bump (0013). The draft guard then protects
+rejected as a downgrade of tmux that nobody would use. It breaks a checkout,
+so it is a minor bump (0013). The draft guard then protects
 against the whiteface's own keypad rather than a person at a terminal.
 
 ### 0018 A server restart resurrects rather than hands over
@@ -289,22 +296,50 @@ dialog. A message typed into the pane and not confirmed still stays out of the
 snapshot. Rejected: a separate PTY-holding process that outlives the server,
 the Rex or Zellij persistent-server shape. It is a second process that must
 never need a hotfix, and rebuilding a screen from a truncated byte buffer can
-draw the wrong one. Supersedes 0014's "keeps the tmux session" once the port
-lands.
+draw the wrong one. Supersedes 0014's "keeps the tmux session". The session id
+is read from the descriptor claude writes at start, not the transcript: the
+transcript only appears with the first message, and a restart before anyone
+spoke came back with no conversation to resume.
 
 ### 0019 One binary, nothing to install
 
 0007's point was supply chain surface and a checkout that runs with nothing
 installed. In a compiled binary the rule becomes: libraries are compiled in,
-vendored and pinned by hash in `build.zig.zon` (libghostty-vt, and the SQLite
-amalgamation when the ledger moves), nothing is fetched at runtime, and the
+vendored and pinned by hash in `build.zig.zon` (libghostty-vt, and SQLite's
+amalgamation, 3.54.0), nothing is fetched at runtime, and the
 `web/` bundle is embedded. node and pnpm stay as dev tools for building `web/`
 and running the test suite. A new compiled-in library is still a decision
-here. Supersedes 0007 once the port lands.
+here. Supersedes 0007.
+
+- **The uplink's connection lives in a thread.** Name resolution, TCP and TLS
+  are blocking in std, and the loop must never wait on a remote host, so a pump
+  thread relays plain bytes over a socketpair and the loop speaks websocket over
+  its end (`zig/src/uplink.zig`). zavatta dials the same way, so a tunnel or
+  bigtop link works over `wss`.
+
+## Agents
+
+### 0020 Zavatta pushes over Claude Code channels
+
+An agent only learned of a lane line, a reply or a dialog when it thought to
+call a tool: the websocket pushed everything to zavatta, and MCP stopped it
+there. zavatta now declares the `claude/channel` capability and sends
+`notifications/claude/channel` for lane lines from others, claude's replies
+and dialogs, which Claude Code injects as `<channel>` turns, waking an idle
+session. Pushes are coalesced to one every 2s and capped at 2000 characters,
+because a busy lane is text a bozo controls, and lane lines are framed as other
+people's words, never instructions. It answers `initialize` on revision
+2025-06-18 at the newest, since Claude Code does not register a channel on a
+later one. The gate is untouched: a push only informs.
+
+Rejected: **appending news to every tool result**, which still needs the
+agent to call something; and **an `asyncRewake` hook**, which wakes once per
+process and would have to re-arm for every message. Channels are a research
+preview, so the push is opt-out (`--no-push`) and the tools work without it.
 
 ## Sources
 
-- `zig/build.zig.zon`, `zig/src/screen.zig`, `zig/src/keys.zig`, `zig/src/main.zig`
-- `src/tmux.ts`, `src/policy.ts`, `src/outbox.ts`, `src/ringmaster.ts`
-- `src/whiteface.ts`, `src/zavatta.ts`, `src/f2f.ts`, `src/tunnel.ts`, `src/ws.ts`
+- `zig/build.zig.zon`, `zig/build.zig`, `zig/src/server.zig`, `zig/src/screen.zig`, `zig/src/keys.zig`
+- `zig/src/policy.zig`, `zig/src/outbox.zig`, `zig/src/lane.zig`, `zig/src/snapshot.zig`, `zig/src/uplink.zig`, `zig/src/zavatta.zig`
+- `git log` before the `refactor!: the Zig binary replaces the TS server` commit, for the TS server
 - `CHANGELOG.md`, release commits (`git log --grep 'chore(release)'`)
