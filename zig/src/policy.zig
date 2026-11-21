@@ -145,12 +145,14 @@ pub const Policy = struct {
     // Keys are a yolo capability; the whiteface is the host and may always
     // answer the pane.
     pub fn submitKey(self: *Policy, key: []const u8, bozo: ?[]const u8, bozo_id: ?[]const u8, whiteface: bool) Key {
-        for (ALLOWED_KEYS) |allowed| {
-            if (std.mem.eql(u8, allowed, key)) break;
+        // The name handed back is the table's own string, which outlives the
+        // message it came in.
+        const named = for (ALLOWED_KEYS) |allowed| {
+            if (std.mem.eql(u8, allowed, key)) break allowed;
         } else return .{ .rejected = "unknown key" };
         if (self.modeFor(bozo_id) != .yolo and !whiteface) return .{ .refused = "gallery" };
-        self.emit(.{ .key = .{ .key = key, .bozo = bozo } });
-        return .{ .send = key };
+        self.emit(.{ .key = .{ .key = named, .bozo = bozo } });
+        return .{ .send = named };
     }
 
     pub fn restore(self: *Policy, entries: []const Pending) !void {

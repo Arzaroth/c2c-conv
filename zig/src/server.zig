@@ -66,6 +66,11 @@ const MAX_BACKLOG = 16 * 1024 * 1024;
 const MAX_CONTROL = 64 * 1024;
 const STATE_EVERY_MS = 100;
 const QUIET_MS = 300;
+// How long a delivery and a key wait for the pane to go quiet before going
+// anyway: a UI that never stops animating must not hold the outbox forever.
+const QUIET_MAX_MS = 3000;
+const KEY_QUIET_MAX_MS = 1000;
+const MAX_KEYS = 32;
 
 pub const PaneState = enum { dead, @"copy-mode", dialog, busy, prompt, unknown };
 
@@ -135,6 +140,8 @@ const Ctl = struct {
     dead: bool = false,
 };
 
+const QueuedKey = struct { name: []const u8, at: i64 };
+
 const Delivery = union(enum) {
     idle,
     backoff: i64,
@@ -191,6 +198,8 @@ pub const Server = struct {
     typed: ?u32 = null,
     known_session: bool = false,
     handover: bool = false,
+    quiet_since: i64 = 0,
+    keys_queued: std.ArrayList(QueuedKey) = .empty,
     io: std.Io = undefined,
     uplink: ?Uplink = null,
     tunnel: ?tunnel_mod.Tunnel = null,
@@ -324,6 +333,7 @@ pub const Server = struct {
         self.outbox.deinit();
         self.lane.deinit();
         self.tail.deinit();
+        self.keys_queued.deinit(self.gpa);
         if (self.ledger) |*l| l.close();
         if (self.tunnel_log.len > 0) self.gpa.free(self.tunnel_log);
         if (self.uplink) |*u| {
@@ -456,6 +466,7 @@ pub const Server = struct {
         self.pollTunnel();
 
         self.checkChild();
+        self.pressKeys();
         self.pollTranscript();
         self.refreshState();
         self.deliver();
@@ -598,9 +609,13 @@ pub const Server = struct {
             .unknown => .unknown,
         });
         if (state == .prompt and now - self.last_output < QUIET_MS) {
-            self.delivery = .{ .backoff = now + 50 };
-            return;
+            if (self.quiet_since == 0) self.quiet_since = now;
+            if (now - self.quiet_since < QUIET_MAX_MS) {
+                self.delivery = .{ .backoff = now + 50 };
+                return;
+            }
         }
+        self.quiet_since = 0;
         // A busy session may not draw the box at all; only a draft that is
         // actually there blocks.
         const drafted = self.readDraft() orelse !through;
@@ -609,6 +624,23 @@ pub const Server = struct {
         self.outbox.begin();
         self.pty.write(entry.text) catch return self.settleHead(.{ .fail = .@"error" });
         self.delivery = .{ .typed = now };
+    }
+
+    // Keys go in order, once the pane has stopped drawing or after a second:
+    // claude draws a dialog before it reads input, and a key sent into that
+    // window is dropped. They are encoded when sent, against the modes claude
+    // has set by then. The names are ALLOWED_KEYS' own strings.
+    fn pressKeys(self: *Server) void {
+        if (self.keys_queued.items.len == 0) return;
+        const now = clock.monoMs();
+        const first = self.keys_queued.items[0];
+        if (now - self.last_output < QUIET_MS and now - first.at < KEY_QUIET_MAX_MS) return;
+        for (self.keys_queued.items) |k| {
+            var buf: [64]u8 = undefined;
+            const bytes = keys.encode(&self.term, k.name, &buf) catch continue;
+            self.pty.write(bytes) catch {};
+        }
+        self.keys_queued.clearRetainingCapacity();
     }
 
     fn retry(self: *Server, now: i64, reason: outbox.HoldReason) void {
@@ -854,10 +886,10 @@ pub const Server = struct {
             switch (self.policy.submitKey(name, conn.name, &conn.id, conn.whiteface)) {
                 .rejected, .refused => |reason| self.sendJson(conn, .{ .type = "key:refused", .key = name, .reason = reason }),
                 .send => |k| {
+                    if (self.keys_queued.items.len >= MAX_KEYS) return self.sendJson(conn, .{ .type = "key:refused", .key = name, .reason = "too many keys waiting" });
                     self.record(.{ .kind = .key, .who = conn.name, .bozo = &conn.id, .text = k });
-                    var buf: [64]u8 = undefined;
-                    const bytes = keys.encode(&self.term, k, &buf) catch return;
-                    self.pty.write(bytes) catch {};
+                    self.keys_queued.append(self.gpa, .{ .name = k, .at = clock.monoMs() }) catch return;
+                    self.pressKeys();
                 },
             }
         } else if (std.mem.eql(u8, kind, "f2f")) {
