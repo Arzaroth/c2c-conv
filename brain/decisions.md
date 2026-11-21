@@ -270,7 +270,7 @@ websocket already was. `types/protocol.d.ts` stays the contract for `web/`, and
 the Zig types mirror it by hand, with the conformance suite catching drift.
 
 - **One poll loop over libc, not `std.Io`.** The server is a single-threaded
-  `poll()` over the PTY and every socket ([architecture/zig.md](architecture/zig.md)).
+  `poll()` over the PTY and every socket ([architecture/overview.md](architecture/overview.md#one-poll-loop)).
   zig's I/O interface was reworked in 0.15 to 0.17 and is still moving; libc's
   is not, and one thread keeps the outbox's "one writer" true without a lock.
 

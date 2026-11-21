@@ -29,8 +29,8 @@ use the indexes.
 
 | Doc | What's here |
 |---|---|
-| [stack.md](stack.md) | Node, TypeScript, vite, xterm, pnpm, mise; why there are no runtime dependencies. |
-| [operations.md](operations.md) | Build, the gate, CI, install, the container, deploying a bigtop, releases. |
+| [stack.md](stack.md) | Zig, libghostty-vt, the compiled-in SQLite, TypeScript and vite for the client, mise; why there are no runtime dependencies. |
+| [operations.md](operations.md) | Building the one binary, the gate, CI, install, the container, deploying a bigtop, releases. |
 | [glossary.md](glossary.md) | The circus vocabulary and the borrowed terms, with the synonyms to avoid. |
 | [decisions.md](decisions.md) | The non-obvious decisions and their rationale, numbered. |
 
@@ -38,27 +38,26 @@ use the indexes.
 
 | Doc | What's here |
 |---|---|
-| [overview.md](architecture/overview.md) | Processes, components, data flow from the pane to a browser and back. Read first. |
-| [tmux.md](architecture/tmux.md) | The isolated tmux server, the pane stream, host bindings, the status line, the traps. |
-| [screen.md](architecture/screen.md) | Reading the pane: `classifyScreen`, `readPromptBox`, ghost suggestions, the injection guard. |
+| [overview.md](architecture/overview.md) | The one binary, its processes, the poll loop, the state dir, data flow from the pane to a browser and back. Read first. |
+| [pane.md](architecture/pane.md) | What replaced tmux: claude's PTY, libghostty-vt, key encoding, the mirror and scrollback, the startup race. |
+| [screen.md](architecture/screen.md) | Reading the pane: `classify`, `readPromptBox`, ghost suggestions, the injection guard. |
 | [gate.md](architecture/gate.md) | `Policy` and `Outbox`: who may send what, and when it lands. |
 | [protocol.md](architecture/protocol.md) | The hand-rolled websocket, the bozo message vocabulary, the control dispatcher, limits. |
 | [transports.md](architecture/transports.md) | Loopback, `--bind`, `--tunnel`, the bigtop and its uplink protocol, reserved rooms. |
 | [security.md](architecture/security.md) | Tokens, the state dir, what each mode can do, rotate and kick. |
-| [zig.md](architecture/zig.md) | The Zig server replacing node and tmux, in progress: its loop, delivery, and what is left to port. |
-| [testing.md](architecture/testing.md) | The unit suite, the real-tmux integration test, CI. |
+| [testing.md](architecture/testing.md) | Zig unit tests beside the code, the black-box conformance suite and its fakes, CI. |
 
 ## Features (the what) - [features/index.md](features/index.md)
 
 | Doc | What's here |
 |---|---|
-| [hosting.md](features/hosting.md) | `c2c host`, `attach`, `invite`, `stop`, passing flags to claude, `--version`. |
-| [modes-and-trust.md](features/modes-and-trust.md) | Gallery and yolo, the prefix keys, the room default, per-bozo trust. |
+| [hosting.md](features/hosting.md) | `c2c host`, `invite`, `stop`, what the invite prints, passing flags to claude, why there is no `attach`. |
+| [modes-and-trust.md](features/modes-and-trust.md) | Gallery and yolo, releasing held messages, the room default, per-bozo trust. |
 | [keypad.md](features/keypad.md) | Answering claude's dialogs from the browser, and who may. |
 | [outbox.md](features/outbox.md) | Cleared messages delivered one at a time; `drain` and `through`. |
 | [f2f-lane.md](features/f2f-lane.md) | The chat lane between the clowns that claude never hears. |
 | [circus.md](features/circus.md) | The roster: who is here, what each may do, presence, typing. |
-| [whiteface.md](features/whiteface.md) | Running the gate from a browser, for headless sessions. |
+| [whiteface.md](features/whiteface.md) | The host's control surface: a second link, always minted, run from a browser. |
 | [history.md](features/history.md) | The readable conversation from the transcript JSONL. |
 | [scrollback.md](features/scrollback.md) | A snapshot of the pane plus its history, separate from the mirror. |
 | [zavatta.md](features/zavatta.md) | An AI agent as a bozo, over MCP, under the same gate. |
@@ -71,15 +70,17 @@ use the indexes.
 
 | If you're asking... | Go to |
 |---|---|
-| How does a bozo message become a "human, typed" turn? | [decisions.md](decisions.md#0001-keystroke-injection-into-a-pty), [architecture/tmux.md](architecture/tmux.md) |
+| How does a bozo message become a "human, typed" turn? | [decisions.md](decisions.md#0001-keystroke-injection-into-a-pty), [architecture/pane.md](architecture/pane.md) |
 | Why mirror the pane instead of rendering the transcript? | [decisions.md](decisions.md#0002-the-pane-is-the-source-of-truth) |
 | Why can a bozo's text never answer a permission prompt? | [architecture/screen.md](architecture/screen.md), [architecture/gate.md](architecture/gate.md) |
 | Why is my message stuck, and what is it waiting for? | [features/outbox.md](features/outbox.md) |
 | Why did a dim suggestion in the prompt box block the queue? | [architecture/screen.md](architecture/screen.md) |
-| Why is the prefix always `C-b` inside a c2c session? | [architecture/tmux.md](architecture/tmux.md) |
-| Why must a host binding never print? | [architecture/tmux.md](architecture/tmux.md#never-let-run-shell-print) |
+| Why are keys encoded at send time rather than from a fixed table? | [architecture/pane.md](architecture/pane.md#keys) |
+| Why does claude in c2c not think it is a child session? | [architecture/pane.md](architecture/pane.md#the-pty) |
+| Where did tmux go, and what does the server do in its place? | [architecture/pane.md](architecture/pane.md), [decisions.md](decisions.md#0016-a-zig-server-on-libghostty-vt-replaces-node-and-tmux) |
 | How do I let one person into the ring and not the other 29? | [features/modes-and-trust.md](features/modes-and-trust.md) |
-| How does a headless host approve anything? | [features/whiteface.md](features/whiteface.md) |
+| How does the host approve anything with no terminal to attach? | [features/whiteface.md](features/whiteface.md), [decisions.md](decisions.md#0017-no-attach-the-host-is-the-whiteface) |
+| How do I get my whiteface link back? | [features/whiteface.md](features/whiteface.md) |
 | How do I share with someone outside my network? | [architecture/transports.md](architecture/transports.md) |
 | What crosses the bigtop, and what does it see? | [architecture/transports.md](architecture/transports.md#the-bigtop) |
 | How does a session on one machine keep a fixed address on another? | [architecture/transports.md](architecture/transports.md#reserved-rooms) |
@@ -91,10 +92,11 @@ use the indexes.
 | How does an agent see what scrolled off the screen, or older turns? | [features/zavatta.md](features/zavatta.md) |
 | I sent the link to the wrong person. Now what? | [features/kick-and-rotate.md](features/kick-and-rotate.md) |
 | Why can an AI bozo not approve its own messages? | [features/zavatta.md](features/zavatta.md), [decisions.md](decisions.md#0010-zavatta-has-no-host-tools) |
+| How does an agent hear about the lane without asking? | [features/zavatta.md](features/zavatta.md#channel-push), [decisions.md](decisions.md#0020-zavatta-pushes-over-claude-code-channels) |
 | Why has the live mirror no scrollback? | [features/scrollback.md](features/scrollback.md) |
 | Which transcript file belongs to this session? | [features/history.md](features/history.md) |
 | What does CI run? How do I cut a release? | [operations.md](operations.md) |
-| Why does a test only fail on a machine without tmux? | [architecture/testing.md](architecture/testing.md) |
+| What does the conformance suite drive, and with what fake claude? | [architecture/testing.md](architecture/testing.md) |
 
 ## Maintaining the brain
 
