@@ -7,28 +7,33 @@ zig = "0.17.1"
 description = "Install the dev dependencies (pnpm)"
 run = 'cd "{{config_root}}" && pnpm install'
 
-# TypeScript now, so there is a compile step: sources in src/, bigtop/ and
-# test/ build to dist/, and vite bundles web/ to dist/web, which the ringmaster
-# serves. Everything that runs code depends on it. The steps live in
-# package.json so there is one definition of the build.
+# The server is one Zig binary with the web client embedded, so the client is
+# built first: vite bundles web/ to dist/web, tsc compiles the conformance
+# suite to dist/test, then zig builds zig/zig-out/bin/c2c around dist/web.
 [tasks.build]
-description = "Compile TypeScript to dist/ and bundle the client to dist/web"
+description = "Build the client, the test suite and the c2c binary"
 depends = ["deps"]
-run = 'cd "{{config_root}}" && pnpm run build'
+run = [
+  'cd "{{config_root}}" && pnpm run build',
+  'cd "{{config_root}}/zig" && zig build -Doptimize=ReleaseSafe',
+]
 
 [tasks.check]
-description = "Type-check everything without emitting"
+description = "Type-check the client and the suite, and compile the server"
 depends = ["deps"]
-run = 'cd "{{config_root}}" && pnpm run check && echo "everything type-checks"'
+run = [
+  'cd "{{config_root}}" && pnpm run check',
+  'cd "{{config_root}}/zig" && zig build',
+  'echo "everything type-checks and compiles"',
+]
 
 [tasks.install]
 description = "Put c2c on your PATH (~/.local/bin/c2c)"
 depends = ["build"]
 run = """
 mkdir -p "$HOME/.local/bin"
-ln -sf "{{config_root}}/dist/src/cli.js" "$HOME/.local/bin/c2c"
-chmod +x "{{config_root}}/dist/src/cli.js"
-echo "c2c -> {{config_root}}/dist/src/cli.js"
+ln -sf "{{config_root}}/zig/zig-out/bin/c2c" "$HOME/.local/bin/c2c"
+echo "c2c -> {{config_root}}/zig/zig-out/bin/c2c"
 command -v c2c >/dev/null && echo "on PATH: $(command -v c2c)" || echo "warning: ~/.local/bin is not on your PATH"
 """
 
@@ -36,61 +41,48 @@ command -v c2c >/dev/null && echo "on PATH: $(command -v c2c)" || echo "warning:
 description = "Remove the c2c symlink"
 run = 'rm -f "$HOME/.local/bin/c2c" && echo "removed"'
 
+# The unit tests live beside the code in zig/src; the conformance suite drives
+# the built binary from outside, through the CLI, the websocket and a fake
+# claude. C2C_SERVER or C2C_BIGTOP point it at another binary.
 [tasks.test]
-description = "Run the whole suite"
+description = "The Zig unit tests, then the conformance suite against the binary"
 depends = ["build"]
-run = 'node --test "{{config_root}}/dist/test/*.test.js"'
-
-# The Zig server embeds the client vite built, so it builds after it.
-[tasks."zig:build"]
-description = "Build the Zig server (zig/zig-out/bin/c2c) with the client embedded"
-depends = ["build"]
-run = 'cd "{{config_root}}/zig" && zig build'
-
-[tasks."zig:test"]
-description = "The Zig unit tests, then the conformance suite against the Zig binary"
-depends = ["zig:build"]
 run = [
   'cd "{{config_root}}/zig" && zig build test',
-  'C2C_SERVER="{{config_root}}/zig/zig-out/bin/c2c" node --test "{{config_root}}/dist/test/conformance.test.js"',
+  'node --test "{{config_root}}/dist/test/*.test.js"',
 ]
-
-[tasks.conformance]
-description = "The server contract suite; C2C_SERVER=<binary> runs it against another server"
-depends = ["build"]
-run = 'node --test "{{config_root}}/dist/test/conformance.test.js"'
 
 [tasks.host]
 description = "Share a session here, over a cloudflared tunnel"
 depends = ["build"]
-run = 'node "{{config_root}}/dist/src/cli.js" host --tunnel'
+run = '"{{config_root}}/zig/zig-out/bin/c2c" host --tunnel'
 
 [tasks.local]
 description = "Share a session here, loopback only (guest forwards a port)"
 depends = ["build"]
-run = 'node "{{config_root}}/dist/src/cli.js" host'
+run = '"{{config_root}}/zig/zig-out/bin/c2c" host'
 
 [tasks.bigtop]
 description = "Run a rendezvous bigtop on :8080"
 depends = ["build"]
-run = 'node "{{config_root}}/dist/bigtop/server.js" --port 8080 --bind 127.0.0.1'
+run = '"{{config_root}}/zig/zig-out/bin/c2c" bigtop --port 8080 --bind 127.0.0.1'
 
 [tasks.zavatta]
 description = "Join the running session as an AI bozo (MCP, stdio)"
 depends = ["build"]
-run = 'node "{{config_root}}/dist/src/cli.js" zavatta'
+run = '"{{config_root}}/zig/zig-out/bin/c2c" zavatta'
 
 [tasks.status]
 description = "Who is connected and what is waiting"
-run = 'node "{{config_root}}/dist/src/cli.js" ctl status'
+run = '"{{config_root}}/zig/zig-out/bin/c2c" ctl status'
 
 [tasks.invite]
-description = "Reprint the bozo instructions"
-run = 'node "{{config_root}}/dist/src/cli.js" invite'
+description = "Reprint the links"
+run = '"{{config_root}}/zig/zig-out/bin/c2c" invite'
 
 [tasks.stop]
 description = "Tear the session down"
-run = 'node "{{config_root}}/dist/src/cli.js" stop'
+run = '"{{config_root}}/zig/zig-out/bin/c2c" stop'
 
 [tasks."docker:build"]
 description = "Build the c2c image, with the image user matching yours"

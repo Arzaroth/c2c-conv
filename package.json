@@ -1,14 +1,11 @@
 {
   "name": "c2c-conv",
   "version": "0.3.6",
-  "description": "Share one Claude Code session with a second person, live",
+  "description": "Share one Claude Code session with other people, live: the web client and the test suite (the server is zig/)",
   "type": "module",
   "packageManager": "pnpm@11.21.0",
-  "bin": {
-    "c2c": "dist/src/cli.js"
-  },
   "scripts": {
-    "build": "tsc -p tsconfig.json && vite build && chmod +x dist/src/cli.js dist/bigtop/server.js",
+    "build": "tsc -p tsconfig.json && vite build",
     "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.web.json",
     "test": "pnpm run build && node --test \"dist/test/*.test.js\""
   },

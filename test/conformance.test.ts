@@ -1,6 +1,7 @@
 // The server's contract as a bozo, the host's CLI and claude see it, with
-// nothing imported from the implementation. It runs against the TS server in
-// the normal suite; C2C_SERVER=<binary> runs it against another one.
+// nothing imported from the implementation: it drives the binary through the
+// CLI, the websocket and the state dir. It was written against the TS server
+// and passed against both before the Zig binary replaced it.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
@@ -8,8 +9,7 @@ import { Bozo, Session, sleep, unavailable, type StartOptions } from './conforma
 
 const skip = unavailable()
 
-// A waiting message carries its reason on its outbox entry. The TS server's
-// drain mode waits up to 15s for a prompt before it names one.
+// A waiting message carries its reason on its outbox entry.
 function held(bozo: Bozo, text: string, reason: string): Promise<unknown> {
   return bozo.waitFor(
     (m) => m.type === 'outbox' && m.entries.some((e: any) => e.text === text && e.reason === reason),
@@ -294,12 +294,12 @@ scenario('the ledger keeps who said and sent what, after the session ends', {}, 
   assert.doesNotMatch(lane, /held/)
 })
 
-// The TS server keeps claude alive across a restart, inside tmux; the Zig one
-// resumes its conversation (decision 0018). Either way the links, the lane and
-// the held queue survive, and a claude started again is started with --resume.
+// claude dies with the server and comes back resuming its conversation
+// (decision 0018), while the links, the lane and the held queue survive.
 async function assertClaudeCameBack(s: Session): Promise<void> {
   const starts = await s.starts()
-  if (starts.length > 1) assert.match(starts.at(-1)!, /--resume \S+/)
+  assert.equal(starts.length, 2, 'claude was started again')
+  assert.match(starts.at(-1)!, /--resume \S+/)
 }
 
 scenario('restart keeps the links, the lane and the held queue', {}, async (s) => {
@@ -454,14 +454,12 @@ scenario('an agent reads the screen and the lane, and cannot press in the galler
   assert.deepEqual(await s.log(), [])
 })
 
-// Only a server that declares the channel capability pushes; the TS one asks
-// its agent to poll, so there is nothing to check against it.
 scenario('a channel push tells the agent about the lane without being asked', {}, async (s) => {
   const bob = await s.bozo('bob')
   await bob.ready()
   const agent = s.zavatta()
   const init = await agent.initialize()
-  if (!init.capabilities.experimental?.['claude/channel']) return
+  assert.ok(init.capabilities.experimental?.['claude/channel'], 'the channel capability is declared')
   assert.ok(init.instructions)
   bob.send({ type: 'f2f', text: 'heads up, do not deploy', nonce: 'n' })
   for (let i = 0; i < 60 && !agent.notifications.length; i++) await sleep(100)
@@ -490,5 +488,7 @@ scenario('the host reads the session in words, and speaks in the lane', {}, asyn
   assert.equal(line.msg.text, 'from the host')
   assert.equal(line.msg.host, true)
 
-  assert.ok((await s.cli('invite', '--session', s.name)).includes(s.token), 'invite prints the link')
+  const invite = await s.cli('invite', '--session', s.name)
+  assert.ok(invite.includes(s.token), 'invite prints the link')
+  assert.ok(invite.includes(await s.whitefaceToken()), 'and the whiteface one, since there is no attach')
 })

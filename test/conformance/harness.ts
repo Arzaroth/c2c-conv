@@ -1,34 +1,29 @@
 // Drives a c2c server from outside, through the CLI, the websocket and the state
-// dir only, so the same suite runs against the TS server and the Zig binary.
-// C2C_SERVER names the binary to test; unset, it is dist/src/cli.js.
-import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
+// dir only. It was written against the TS server and kept green against both
+// until the Zig binary replaced it. C2C_SERVER names the binary to test;
+// unset, it is zig/zig-out/bin/c2c.
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { appendFile, mkdtemp, readFile, rm, writeFile, mkdir, chmod } from 'node:fs/promises'
 import { createServer, type AddressInfo } from 'node:net'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
-import { PROJECT_ROOT } from '../../src/root.js'
+// Compiled to dist/test/conformance, three levels below the checkout.
+const PROJECT_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..')
 
 const run = promisify(execFile)
 
-export const SERVER = process.env.C2C_SERVER || null
-// The bigtop under test, which defaults to the server's: C2C_BIGTOP (a binary,
-// or "ts") lets one half of a pair be checked against the other.
-const BIGTOP = process.env.C2C_BIGTOP === 'ts' ? null : process.env.C2C_BIGTOP || SERVER
-const CLI = join(PROJECT_ROOT, 'dist', 'src', 'cli.js')
+export const SERVER = process.env.C2C_SERVER || join(PROJECT_ROOT, 'zig', 'zig-out', 'bin', 'c2c')
+// The bigtop under test, which defaults to the server's.
+const BIGTOP = process.env.C2C_BIGTOP || SERVER
 const FAKE = join(PROJECT_ROOT, 'dist', 'test', 'conformance', 'fake-claude.js')
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-// The TS server needs tmux; a server under test that does not is never skipped.
 export function unavailable(): string | false {
-  if (SERVER) return false
-  try {
-    execFileSync('tmux', ['-V'], { stdio: 'ignore' })
-    return false
-  } catch {
-    return 'tmux is not installed, and the TS server needs it'
-  }
+  return existsSync(SERVER) ? false : `no server at ${SERVER}: mise run build first`
 }
 
 function freePort(): Promise<number> {
@@ -86,8 +81,7 @@ export class Session {
     this.#root = await mkdtemp('/tmp/c2c-')
     const home = join(this.#root, 'home')
     const bin = join(this.#root, 'bin')
-    const tmux = join(this.#root, 'tmux')
-    await Promise.all([mkdir(home), mkdir(bin), mkdir(tmux)])
+    await Promise.all([mkdir(home), mkdir(bin)])
     await writeFile(join(bin, 'claude'), `#!/bin/sh\nexec "${process.execPath}" "${FAKE}" "$@"\n`)
     await chmod(join(bin, 'claude'), 0o755)
     // A cloudflared that announces a quick tunnel named after its own pid, and
@@ -104,14 +98,10 @@ export class Session {
     await chmod(join(bin, 'cloudflared'), 0o755)
     await writeFile(this.#ctl, '')
 
-    // A tmux server of its own: a session created on an already-running server
-    // inherits that server's PATH and would start the real claude.
     this.#env = {
       ...process.env,
       HOME: home,
       PATH: `${bin}:${process.env.PATH}`,
-      TMUX_TMPDIR: tmux,
-      TMUX: '',
       FAKE_CLAUDE_LOG: this.#log,
       FAKE_CLAUDE_CTL: this.#ctl,
       C2C_CLOUDFLARED: join(bin, 'cloudflared'),
@@ -120,8 +110,7 @@ export class Session {
     const via: string[] = []
     if (bigtop) {
       this.#bigtopPort = await freePort()
-      const [cmd, argv] = BIGTOP ? [BIGTOP, ['bigtop']] : [process.execPath, [join(PROJECT_ROOT, 'dist', 'bigtop', 'server.js')]]
-      this.#bigtop = spawn(cmd, [...argv, '--port', String(this.#bigtopPort), '--bind', '127.0.0.1'], { stdio: 'ignore', env: this.#env })
+      this.#bigtop = spawn(BIGTOP, ['bigtop', '--port', String(this.#bigtopPort), '--bind', '127.0.0.1'], { stdio: 'ignore', env: this.#env })
       await until('the bigtop to listen', 10_000, async () => ((await fetch(this.bigtopHttp('/healthz')).catch(() => null))?.ok ? true : undefined))
       via.push('--bigtop', `ws://127.0.0.1:${this.#bigtopPort}`, '--room', this.room)
     }
@@ -145,8 +134,7 @@ export class Session {
   }
 
   async cli(...args: string[]): Promise<string> {
-    const [cmd, argv] = SERVER ? [SERVER, args] : [process.execPath, [CLI, ...args]]
-    const { stdout } = await run(cmd, argv, { env: this.#env, timeout: 30_000 })
+    const { stdout } = await run(SERVER, args, { env: this.#env, timeout: 30_000 })
     return stdout
   }
 
@@ -231,8 +219,7 @@ export class Session {
 
   // An agent joined over MCP, driven over its stdio.
   zavatta(name = 'zavatta'): Agent {
-    const [cmd, argv] = SERVER ? [SERVER, ['zavatta']] : [process.execPath, [CLI, 'zavatta']]
-    const child = spawn(cmd, [...argv, '--session', this.name, '--name', name], { env: this.#env, stdio: ['pipe', 'pipe', 'ignore'] })
+    const child = spawn(SERVER, ['zavatta', '--session', this.name, '--name', name], { env: this.#env, stdio: ['pipe', 'pipe', 'ignore'] })
     const agent = new Agent(child)
     this.#agents.push(agent)
     return agent
@@ -245,11 +232,6 @@ export class Session {
       await this.cli('stop', '--session', this.name)
     } catch {}
     this.#bigtop?.kill()
-    if (!SERVER) {
-      try {
-        await run('tmux', ['-L', 'c2c', 'kill-server'], { env: this.#env })
-      } catch {}
-    }
     await rm(this.#root, { recursive: true, force: true })
   }
 }

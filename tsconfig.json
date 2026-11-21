@@ -16,5 +16,5 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts", "bigtop/**/*.ts", "test/**/*.ts", "types/**/*.d.ts"]
+  "include": ["test/**/*.ts", "types/**/*.d.ts"]
 }
