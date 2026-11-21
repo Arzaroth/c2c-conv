@@ -70,6 +70,28 @@ fn isBlank(cp: u21) bool {
     };
 }
 
+pub const Mirror = struct {
+    data: []u8,
+    x: u16,
+    y: u16,
+};
+
+// The visible screen as rows of text and SGR, what capture-pane -e gave the
+// browser to seed its mirror with; the cursor is sent beside it.
+pub fn mirror(gpa: std.mem.Allocator, t: *vt.Terminal) !Mirror {
+    const pages = &t.screens.active.pages;
+    const top = pages.pin(.{ .active = .{ .x = 0, .y = 0 } }) orelse return error.NoScreen;
+    const bottom = pages.pin(.{ .active = .{ .x = t.cols - 1, .y = t.rows - 1 } }) orelse return error.NoScreen;
+    var formatter: vt.formatter.ScreenFormatter = .init(t.screens.active, .{ .emit = .vt, .trim = true });
+    formatter.content = .{ .selection = vt.Selection.init(top, bottom, false) };
+    formatter.extra = .none;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    try formatter.format(&out.writer);
+    const cursor = t.screens.active.cursor;
+    return .{ .data = try out.toOwnedSlice(), .x = cursor.x, .y = @intCast(cursor.y) };
+}
+
 fn startsWithAfterSpace(line: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), prefix);
 }
@@ -115,6 +137,40 @@ pub fn classify(lines: []const []const u8) State {
     if (anyIn(lines, &BUSY)) return .busy;
     if (box != null) return .prompt;
     return .unknown;
+}
+
+test "the mirror reproduces the visible screen, colours included" {
+    var t: vt.Terminal = try .init(testing.io, testing.allocator, .{ .cols = 40, .rows = 6 });
+    defer t.deinit(testing.allocator);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    for (0..10) |i| {
+        var line: [32]u8 = undefined;
+        stream.nextSlice(try std.fmt.bufPrint(&line, "scrolled {d}\r\n", .{i}));
+    }
+    stream.nextSlice("\x1b[1;31mred\x1b[0m and \x1b[2mdim\x1b[0m");
+
+    const m = try mirror(testing.allocator, &t);
+    defer testing.allocator.free(m.data);
+    try testing.expect(std.mem.indexOf(u8, m.data, "scrolled 4") == null);
+    try testing.expect(std.mem.indexOf(u8, m.data, "\x1b[") != null);
+
+    var copy: vt.Terminal = try .init(testing.io, testing.allocator, .{ .cols = 40, .rows = 6 });
+    defer copy.deinit(testing.allocator);
+    var replay = copy.vtStream();
+    defer replay.deinit();
+    const crlf = try std.mem.replaceOwned(u8, testing.allocator, m.data, "\n", "\r\n");
+    defer testing.allocator.free(crlf);
+    replay.nextSlice(crlf);
+    var snap_a = try snapshot(testing.allocator, &t);
+    defer snap_a.deinit();
+    var snap_b = try snapshot(testing.allocator, &copy);
+    defer snap_b.deinit();
+    try testing.expectEqual(snap_a.plain.len, snap_b.plain.len);
+    for (snap_a.plain, snap_b.plain) |a, b| try testing.expectEqualStrings(a, b);
+    for (snap_a.typed, snap_b.typed) |a, b| try testing.expectEqualStrings(a, b);
+    try testing.expectEqual(@as(u16, 11), m.x);
+    try testing.expectEqual(@as(u16, 5), m.y);
 }
 
 const testing = std.testing;
