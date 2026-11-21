@@ -12,6 +12,7 @@ c2c log [-s NAME] [--f2f] [--kind K,K] [--grep TEXT] [-n N]
 
 It reads `~/.c2c-conv/<session>/ledger.sqlite` directly, so it works with no
 ringmaster running and after `c2c stop`. Newest last, 100 rows by default.
+`--f2f` is `--kind f2f`; `--grep` matches the text or the name.
 
 ## What is recorded
 
@@ -20,11 +21,11 @@ ringmaster running and after `c2c stop`. Newest last, 100 rows by default.
 | `f2f` | a line in the [lane](f2f-lane.md); `who` is `host` for `c2c say` | |
 | `sent` | a yolo bozo's message, straight to the outbox | |
 | `held` / `approved` / `denied` | the gallery queue | `#id` |
-| `delivered` / `failed` | the [outbox](outbox.md) typed it, or gave up | `oN` |
-| `key` | a key pressed from the browser or zavatta | |
+| `delivered` / `failed` | the [outbox](outbox.md) typed it, or gave up (the text carries why) | `oN` |
+| `key` | a key pressed from the browser, the whiteface or zavatta | |
 | `mode` / `trust` | room default, one bozo's override | |
-| `join` / `leave` / `kick` | the [circus](circus.md); `join` carries the origin | |
-| `whiteface` | a claim, granted or refused | |
+| `join` / `leave` / `kick` | the [circus](circus.md); `join` carries the transport | |
+| `whiteface` | a claim, `claimed` or `refused` | |
 | `rotate` | the link was reset (the token is never written) | |
 | `start` | `hosted` or `restarted` ([restart.md](restart.md)) | |
 
@@ -35,19 +36,26 @@ it is not a column.
 ## Kept, and capped
 
 The file is per session name and outlives stop, so hosting the same name again
-appends to it. `MAX_LEDGER_ROWS` (200000) caps it, pruned oldest first every 500
+appends to it. It holds every bozo's words, so it is created 0600 before SQLite
+opens it rather than left to the umask
+([../architecture/security.md](../architecture/security.md)). `MAX_LEDGER_ROWS` (200000) caps it, pruned oldest first every 500
 writes: a bozo can write to the lane as fast as it likes. Delete the file to
 forget a session.
 
 ## Never load-bearing
 
-`node:sqlite` is built into node 22.13 and later, so this is not a dependency
-([../decisions.md](../decisions.md#0015-the-ledger-uses-the-sqlite-built-into-node)).
-On an older node the ledger is off, with one line in `ringmaster.log`. A write
-that fails is logged and dropped: a full disk costs the record, not the session.
+SQLite is the amalgamation compiled into the binary, vendored and pinned by hash
+([../decisions.md](../decisions.md#0019-one-binary-nothing-to-install)), with
+the schema and file the TS server's `node:sqlite` wrote
+([../decisions.md](../decisions.md#0015-the-ledger-uses-the-sqlite-built-into-node)),
+so an older ledger reads the same. A file that cannot be opened turns the ledger
+off with one line in `ringmaster.log`; a write that fails is logged and
+dropped, and `record` never fails: a full disk costs the record, not the
+session.
 
 ## Sources
 
-- `src/ledger.ts` (`Ledger`, `readLedger`, `MAX_LEDGER_ROWS`)
-- `src/ringmaster.ts` (`#record`, `#recordPolicy`), `src/cli.ts` (`cmdLog`), `src/paths.ts` (`ledgerFile`)
-- `test/ledger.test.ts`
+- `zig/src/ledger.zig` (`Ledger`, `open`, `record`, `read`, `MAX_LEDGER_ROWS`, `PRUNE_EVERY`, `SCHEMA`)
+- `zig/src/server.zig` (`record`, `recordPolicy`), `zig/src/cli.zig` (`log`)
+- `zig/build.zig`, `zig/build.zig.zon` (the `sqlite` dependency)
+- `test/conformance.test.ts` ("the ledger keeps who said and sent what, after the session ends")

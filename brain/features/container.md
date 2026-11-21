@@ -6,15 +6,31 @@ C2C_UID=$(id -u) C2C_GID=$(id -g) docker compose -f ~/repos/c2c-conv/compose.yam
 ```
 
 Compose builds the image on the first `up`, passing `C2C_UID` / `C2C_GID` so the
-image user takes your ids. From the c2c-conv checkout, `mise run docker:build`
-rebuilds it and `mise run docker:host` runs the compose command for the checkout
-directory itself.
+image user takes your ids and can write the bind mounts. From the c2c-conv
+checkout, `mise run docker:build` rebuilds it and `mise run docker:host` runs
+the compose command for the current directory.
 
-The image (`Dockerfile`, `node:24-bookworm-slim`) has node, tmux, git, claude and
-cloudflared, and builds c2c inside rather than copying a host `dist/`. It runs
-one headless session for the directory compose was started from, over a tunnel
-by default, and prints the bozo and whiteface links in its log. `docker stop`
-ends the session the way `c2c stop` does (the entrypoint traps TERM).
+## The image
+
+Three stages (`Dockerfile`):
+
+1. **client** (`node:24-bookworm-slim`): pnpm and vite bundle `web/`.
+2. **server** (`debian:bookworm-slim`): the pinned zig release, checked against
+   its sha256, builds `zig/` with `ReleaseSafe` around that bundle.
+3. **runtime** (`node:24-bookworm-slim`): git, cloudflared from Cloudflare's own
+   release, Claude Code from npm, and the `c2c` binary. node stays only because
+   Claude Code needs it.
+
+No tmux and no c2c source in the final image, just the binary
+([../decisions.md](../decisions.md#0019-one-binary-nothing-to-install)).
+
+## Running
+
+It runs one headless session for the directory compose was started from, over a
+tunnel by default, and prints the links, the whiteface one included, in its
+log. `c2c host` returns once the session is up, so the entrypoint follows
+`ringmaster.log` until the server exits, and traps TERM and INT into `c2c stop`
+so bozos get a `bye` rather than a vanished session (`stop_grace_period: 15s`).
 
 What `compose.yaml` brings in:
 
@@ -25,13 +41,14 @@ What `compose.yaml` brings in:
 - **The project**, mounted at the same path it has on the host, so the transcript
   and claude's recorded workspace trust carry over.
 - **The port**, published on `127.0.0.1:7331` only. Inside, c2c binds every
-  interface (`--bind 0.0.0.0`) and warns; the published port is the boundary.
+  interface (`--bind 0.0.0.0`); the published port is the boundary.
 
 `C2C_ARGS` replaces the default `--tunnel` (`"--tunnel --yolo"`,
-`--bigtop wss://...`). `docker compose exec c2c c2c attach` for the terminal,
-`docker compose exec c2c c2c ctl status` for the rest. If claude asks whether to
-trust the folder, answer it from the whiteface link: the keypad works for the
-whiteface in either mode.
+`--bigtop wss://...`). There is no terminal to attach to: the host drives the
+session from the whiteface link, and `docker compose exec c2c c2c ctl status`
+(or `c2c invite`, `c2c say`) for the rest. If claude asks whether to trust the
+folder, answer it from the whiteface link: the keypad works for the whiteface
+in either mode ([keypad.md](keypad.md)).
 
 In yolo a bozo runs commands as the container user over the mounted paths,
 rather than as you over everything.
