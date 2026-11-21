@@ -1,6 +1,17 @@
 const std = @import("std");
 const c = @import("c");
 
+// What a Claude Code session leaves in the environment of what it runs. The
+// claude c2c starts is a session of its own for people to share, and with
+// these it takes itself for a child: no transcript, so no history tab, and no
+// session descriptor, so a restart cannot resume it.
+pub const PARENT_SESSION = [_][*:0]const u8{
+    "CLAUDECODE",                    "CLAUDE_CODE_CHILD_SESSION",  "CLAUDE_CODE_CHILD_NOTES_DIR",
+    "CLAUDE_CODE_SESSION_ID",        "CLAUDE_CODE_ENTRYPOINT",     "CLAUDE_CODE_MESSAGING_SOCKET",
+    "CLAUDE_CODE_MESSAGING_TOKEN",   "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_EXECPATH",
+    "CLAUDE_PID",                    "CLAUDE_AGENT_SDK_VERSION",
+};
+
 pub const Pty = struct {
     master: c_int,
     pid: c.pid_t,
@@ -31,6 +42,7 @@ pub const Pty = struct {
             _ = c.setenv("TERM", "xterm-256color", 1);
             _ = c.setenv("COLORTERM", "truecolor", 1);
             _ = c.unsetenv("TMUX");
+            for (PARENT_SESSION) |name| _ = c.unsetenv(name);
             _ = c.execvp(argv[0].?, @ptrCast(argv.ptr));
             c._exit(127);
         }
