@@ -9,6 +9,7 @@ test {
     _ = screen;
     _ = keys;
     _ = @import("policy.zig");
+    _ = @import("outbox.zig");
 }
 
 var pane: Pty = undefined;
