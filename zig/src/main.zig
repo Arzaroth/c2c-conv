@@ -10,6 +10,7 @@ test {
     _ = keys;
     _ = @import("policy.zig");
     _ = @import("outbox.zig");
+    _ = @import("ws.zig");
 }
 
 var pane: Pty = undefined;
