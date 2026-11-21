@@ -111,6 +111,10 @@ export class Session {
     return this.cli('ctl', ...args, '--session', this.name)
   }
 
+  http(path: string): string {
+    return `http://127.0.0.1:${this.#port}${path}`
+  }
+
   url(token = this.token): string {
     return `ws://127.0.0.1:${this.#port}/?t=${encodeURIComponent(token)}`
   }

@@ -142,3 +142,80 @@ scenario('after stop the link is dead', {}, async (s) => {
   await Promise.race([alice.closed, sleep(5000)])
   await assert.rejects(Bozo.open(s.url()))
 })
+
+scenario('a bozo is seeded with the screen, and refresh sends it again', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  const seed = await alice.waitFor((m) => m.type === 'screen')
+  assert.match(seed.data, /❯/)
+  assert.match(seed.data, /auto mode on/)
+  assert.ok(Number.isInteger(seed.cursor.x) && Number.isInteger(seed.cursor.y))
+
+  const since = alice.mark()
+  alice.send({ type: 'refresh' })
+  const again = await alice.waitFor((m) => m.type === 'screen', { since })
+  assert.match(again.data, /auto mode on/)
+})
+
+scenario('the roster lists everyone and drops whoever leaves', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  const bob = await s.bozo('bob')
+  const both = await alice.waitFor((m) => m.type === 'roster' && m.bozos.length === 2)
+  assert.deepEqual(both.bozos.map((b: any) => b.name).sort(), ['alice', 'bob'])
+  assert.equal(both.mode, 'gallery')
+  for (const b of both.bozos) {
+    assert.equal(b.mode, 'gallery')
+    assert.equal(b.trusted, false)
+    assert.equal(b.whiteface, false)
+    assert.equal(typeof b.since, 'number')
+  }
+  const since = alice.mark()
+  bob.close()
+  const one = await alice.waitFor((m) => m.type === 'roster' && m.bozos.length === 1, { since })
+  assert.equal(one.bozos[0].name, 'alice')
+})
+
+scenario('a rename is cleaned, confirmed and reaches the roster', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  const since = alice.mark()
+  alice.send({ type: 'name', name: 'carol<script>!' })
+  assert.equal((await alice.waitFor((m) => m.type === 'named', { since })).name, 'carolscript')
+  await alice.waitFor((m) => m.type === 'roster' && m.bozos.some((b: any) => b.name === 'carolscript'), { since })
+})
+
+scenario('typing reaches the others and not the typist', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  const bob = await s.bozo('bob')
+  alice.send({ type: 'typing' })
+  const typing = await bob.waitFor((m) => m.type === 'typing')
+  assert.equal(typing.name, 'alice')
+  await sleep(300)
+  assert.equal(alice.messages.some((m) => m.type === 'typing'), false)
+})
+
+scenario('host commands from a bozo are refused at the server', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  alice.send({ type: 'submit', text: 'let me in' })
+  await alice.waitFor((m) => m.type === 'pending')
+  alice.send({ type: 'approve-all' })
+  const reply = await alice.waitFor((m) => m.type === 'control')
+  assert.equal(reply.ok, false)
+  await sleep(500)
+  assert.deepEqual(await s.submitted(), [])
+})
+
+scenario('the client is served, never cached, and nothing outside it', {}, async (s) => {
+  const page = await fetch(s.http('/'))
+  assert.equal(page.status, 200)
+  assert.match(page.headers.get('content-type') ?? '', /text\/html/)
+  assert.match(page.headers.get('cache-control') ?? '', /no-store/)
+  const html = await page.text()
+  const script = html.match(/src="\/?(assets\/[^"]+\.js)"/)?.[1]
+  assert.ok(script, 'the page names its bundle')
+  const js = await fetch(s.http(`/${script}`))
+  assert.equal(js.status, 200)
+  assert.match(js.headers.get('content-type') ?? '', /javascript/)
+  await js.arrayBuffer()
+  assert.equal((await fetch(s.http('/nope.js'))).status, 404)
+  assert.equal((await fetch(s.http('/%2e%2e/package.json'))).status, 404)
+})
