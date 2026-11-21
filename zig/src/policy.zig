@@ -232,7 +232,16 @@ fn isSpace(cp: u21) bool {
     };
 }
 
-// A newline inside bozo text would split one message into several turns.
+// C0 and C1 controls and DEL. Text goes to the PTY as bytes, so an ESC in it
+// would be read by claude as the start of a key: under the kitty protocol
+// ESC[13u is Enter, and a message the host approved could carry keystrokes it
+// never showed.
+fn isControl(cp: u21) bool {
+    return cp < 0x20 or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F);
+}
+
+// A newline inside bozo text would split one message into several turns, and
+// a control character would act as a key.
 pub fn normalize(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -245,6 +254,7 @@ pub fn normalize(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
             space = true;
             continue;
         }
+        if (isControl(cp)) continue;
         if (space and out.items.len > 0) try out.append(gpa, ' ');
         space = false;
         try out.appendSlice(gpa, slice);
@@ -370,6 +380,12 @@ test "approve-all and deny-all empty the queue" {
     }
     try testing.expectEqual(@as(usize, 2), all.len);
     try testing.expectEqual(@as(usize, 0), p.list().len);
+}
+
+test "control characters never reach the pane" {
+    const clean = try normalize(testing.allocator, "run\x1b[13u it\x03 now\x7f\u{9b}");
+    defer testing.allocator.free(clean);
+    try testing.expectEqualStrings("run[13u it now", clean);
 }
 
 test "the length cap counts UTF-16 units" {
