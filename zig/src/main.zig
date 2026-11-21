@@ -6,6 +6,7 @@ test {
     _ = @import("policy.zig");
     _ = @import("outbox.zig");
     _ = @import("ws.zig");
+    _ = @import("sys.zig");
 }
 
 pub fn main(init: std.process.Init) !void {

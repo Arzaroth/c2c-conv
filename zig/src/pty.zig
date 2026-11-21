@@ -20,11 +20,39 @@ pub const Pty = struct {
         return .{ .master = master, .pid = pid };
     }
 
+    // argv ends with its null; claude starts in cwd, as tmux's -c did.
+    pub fn spawnIn(argv: []const ?[*:0]const u8, cwd: [*:0]const u8, cols: u16, rows: u16) !Pty {
+        var ws: c.struct_winsize = .{ .ws_col = cols, .ws_row = rows, .ws_xpixel = 0, .ws_ypixel = 0 };
+        var master: c_int = -1;
+        const pid = c.forkpty(&master, null, null, &ws);
+        if (pid < 0) return error.ForkPtyFailed;
+        if (pid == 0) {
+            if (c.chdir(cwd) != 0) c._exit(126);
+            _ = c.setenv("TERM", "xterm-256color", 1);
+            _ = c.setenv("COLORTERM", "truecolor", 1);
+            _ = c.unsetenv("TMUX");
+            _ = c.execvp(argv[0].?, @ptrCast(argv.ptr));
+            c._exit(127);
+        }
+        _ = c.fcntl(master, c.F_SETFD, @as(c_int, c.FD_CLOEXEC));
+        return .{ .master = master, .pid = pid };
+    }
+
     pub fn write(self: Pty, bytes: []const u8) !void {
         var rest = bytes;
+        var stalls: usize = 0;
         while (rest.len > 0) {
             const n = c.write(self.master, rest.ptr, rest.len);
-            if (n < 0) return error.WriteFailed;
+            if (n < 0) {
+                const e = std.c._errno().*;
+                if ((e == c.EAGAIN or e == c.EINTR) and stalls < 100) {
+                    stalls += 1;
+                    var fds = [_]c.struct_pollfd{.{ .fd = self.master, .events = c.POLLOUT, .revents = 0 }};
+                    _ = c.poll(&fds, 1, 100);
+                    continue;
+                }
+                return error.WriteFailed;
+            }
             rest = rest[@intCast(n)..];
         }
     }
