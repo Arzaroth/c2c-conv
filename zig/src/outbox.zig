@@ -150,15 +150,21 @@ pub const Outbox = struct {
         self.free(e);
     }
 
-    // The head, marked as going in. null when there is nothing to send.
+    // The head, to be tried. It is only marked as going in by `begin`, when
+    // its text is actually typed: a held message stays waiting, so a retry
+    // every 400ms does not flip it back and forth for every bozo, and it can
+    // still be cancelled.
     pub fn next(self: *Outbox) ?*Entry {
         if (self.queue.items.len == 0) return null;
+        return &self.queue.items[0];
+    }
+
+    pub fn begin(self: *Outbox) void {
+        if (self.queue.items.len == 0) return;
         const head = &self.queue.items[0];
-        if (head.state != .sending) {
-            head.state = .sending;
-            self.emit(.changed);
-        }
-        return head;
+        if (head.state == .sending) return;
+        head.state = .sending;
+        self.emit(.changed);
     }
 
     // Settles the head handed out by `next`. The reason stays on a retried
@@ -180,11 +186,12 @@ pub const Outbox = struct {
                 self.emit(.changed);
             },
             .retry => |reason| {
-                const changed = head.reason != reason;
+                const new_reason = head.reason != reason;
+                const was_sending = head.state == .sending;
                 head.state = .waiting;
                 head.reason = reason;
-                if (changed) self.emit(.{ .waiting = .{ .entry = head, .reason = reason } });
-                self.emit(.changed);
+                if (new_reason) self.emit(.{ .waiting = .{ .entry = head, .reason = reason } });
+                if (new_reason or was_sending) self.emit(.changed);
             },
         }
     }
@@ -236,6 +243,22 @@ test "a retry keeps the head and says why once per change" {
     try testing.expectEqual(@as(usize, 2), waiting);
 }
 
+test "a held head stays waiting and quiet until something changes" {
+    var o: Outbox = .init(testing.allocator);
+    defer o.deinit();
+    var rec: Recorder = .{};
+    defer rec.events.deinit(testing.allocator);
+    _ = try o.add("one", null);
+    o.listener = .{ .ctx = &rec, .call = Recorder.call };
+    for (0..5) |_| {
+        _ = o.next();
+        o.finish(.{ .retry = .dialog });
+    }
+    try testing.expectEqual(@as(usize, 2), rec.events.items.len);
+    try testing.expectEqual(@TypeOf(o.list()[0].state).waiting, o.list()[0].state);
+    o.release(try o.cancel(1));
+}
+
 test "a failure drops the head loudly" {
     var o: Outbox = .init(testing.allocator);
     defer o.deinit();
@@ -256,6 +279,7 @@ test "the one going in cannot be cancelled or bumped past" {
     _ = try o.add("two", null);
     _ = try o.add("three", null);
     _ = o.next();
+    o.begin();
     try testing.expectError(error.Sending, o.cancel(1));
     try o.bump(3);
     try testing.expectEqualStrings("three", o.list()[1].text);

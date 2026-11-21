@@ -606,6 +606,7 @@ pub const Server = struct {
         const drafted = self.readDraft() orelse !through;
         if (drafted) return self.retry(now, .draft);
         self.typed = entry.id;
+        self.outbox.begin();
         self.pty.write(entry.text) catch return self.settleHead(.{ .fail = .@"error" });
         self.delivery = .{ .typed = now };
     }
