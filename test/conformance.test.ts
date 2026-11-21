@@ -270,3 +270,26 @@ scenario('in through mode a message goes into a busy session', { yolo: true, out
   alice.send({ type: 'submit', text: 'queued while busy' })
   assert.deepEqual(await s.waitSubmitted('queued while busy'), ['queued while busy'])
 })
+
+scenario('the ledger keeps who said and sent what, after the session ends', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  alice.send({ type: 'f2f', text: 'between us', nonce: 'n' })
+  alice.send({ type: 'submit', text: 'please' })
+  const pending = await alice.waitFor((m) => m.type === 'pending')
+  await s.ctl('approve', String(pending.id))
+  await s.waitSubmitted('please')
+  for (let i = 0; i < 100 && !/delivered/.test(await s.cli('log', '--session', s.name)); i++) await sleep(100)
+
+  await s.cli('stop', '--session', s.name)
+  const log = await s.cli('log', '--session', s.name)
+  assert.match(log, /f2f\s+alice: between us/)
+  assert.match(log, /held\s+#1 alice: please/)
+  assert.match(log, /approved\s+#1 alice: please/)
+  assert.match(log, /delivered\s+o1 alice: please/)
+  assert.match(log, /join\s+alice/)
+
+  const lane = await s.cli('log', '--session', s.name, '--f2f')
+  assert.match(lane, /between us/)
+  assert.doesNotMatch(lane, /held/)
+})
