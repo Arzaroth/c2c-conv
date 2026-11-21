@@ -293,3 +293,56 @@ scenario('the ledger keeps who said and sent what, after the session ends', {}, 
   assert.match(lane, /between us/)
   assert.doesNotMatch(lane, /held/)
 })
+
+// The TS server keeps claude alive across a restart, inside tmux; the Zig one
+// resumes its conversation (decision 0018). Either way the links, the lane and
+// the held queue survive, and a claude started again is started with --resume.
+async function assertClaudeCameBack(s: Session): Promise<void> {
+  const starts = await s.starts()
+  if (starts.length > 1) assert.match(starts.at(-1)!, /--resume \S+/)
+}
+
+scenario('restart keeps the links, the lane and the held queue', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  alice.send({ type: 'f2f', text: 'remember me', nonce: 'n' })
+  await alice.waitFor((m) => m.type === 'f2f')
+  alice.send({ type: 'submit', text: 'held over' })
+  await alice.waitFor((m) => m.type === 'pending')
+  const whiteface = await s.whitefaceToken()
+  await sleep(1500)
+
+  await s.cli('restart', '--session', s.name)
+  await Promise.race([alice.closed, sleep(5000)])
+
+  const bob = await s.bozo('bob')
+  await bob.ready()
+  const hoink = await bob.waitFor((m) => m.type === 'hoink')
+  assert.ok(hoink.f2f.some((l: any) => l.text === 'remember me'), 'the lane survived')
+  assert.equal(await s.whitefaceToken(), whiteface, 'the whiteface link survived')
+  const host = await s.bozo('host', whiteface)
+  const held = await host.waitFor((m) => m.type === 'hoink')
+  assert.equal(held.whiteface, true)
+  assert.deepEqual(held.pending.map((p: any) => p.text), ['held over'])
+  await assertClaudeCameBack(s)
+})
+
+scenario('a crashed server comes back from its snapshot', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  await sleep(1500)
+  process.kill((await s.meta()).pid, 'SIGKILL')
+  await Promise.race([alice.closed, sleep(5000)])
+
+  await s.cli('restart', '--session', s.name)
+  const bob = await s.bozo('bob')
+  await bob.ready()
+  await assertClaudeCameBack(s)
+})
+
+scenario('stop leaves nothing to restart', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  await s.cli('stop', '--session', s.name)
+  await assert.rejects(s.cli('restart', '--session', s.name))
+})
