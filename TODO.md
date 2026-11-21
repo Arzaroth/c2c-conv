@@ -1,95 +1,72 @@
 # TODO
 
 What is left, and why each thing is worth doing. Grounded in the code as it
-stands at v0.3.6: the architecture is finished for what it does, so almost
-nothing here is plumbing.
+stands after the Zig server replaced the TS one and tmux.
 
-Done in v0.3.6: reserved bigtop rooms, so a session running on one machine
-keeps a fixed address on another, claimed only with its room key and waited in
-while the host is away; a closed websocket that lets go of its peer; the history
-following a `/clear`; a message that never went in no longer reported as sent;
-and the scrollback, in the tab and for agents, saying when a full-screen pane
-kept none. Done in v0.3.5: the ledger and `c2c log`, a SQLite record of the lane, the gate
-and the outbox kept after stop; `c2c restart`, a new ringmaster for a running
-session with the links, the tunnel, the lane and both queues kept; zavatta's
-`c2c_scrollback` and paged `c2c_history`; a one-line answer no longer hides the
-input box. Done in v0.3.4: a dialog hint left in the transcript above the input
-box no longer wedges the outbox. Done in v0.3.3: per-bozo trust, so one person can be
-let into the ring without the other twenty-nine coming with them; the circus -
-a roster with presence, which is also what `kick` and `trust` needed before
-they could be whiteface commands; and CI, which installs tmux and runs the
-whole suite on every push.
+Done since v0.3.5 (unreleased): the server is one Zig binary on libghostty-vt
+with the client embedded and no tmux; the host is the whiteface; `c2c restart`
+resurrects claude with `--resume`; zavatta pushes lane lines, replies and
+dialogs over Claude Code channels and can dial `wss`; the container, CI and the
+bigtop deploy run the binary. The drift items listed at v0.3.5 went with the
+TS server: `src/transport/local.ts` and its `../` stripping (the client is now
+served from an embedded table), the tmux integration test, the mode aliases
+listed twice, the cloudflared resolution comment and the bigtop README's
+`npm ci`.
 
 How the code works is in [brain/BRAIN.md](brain/BRAIN.md). It keeps no
 open-work list of its own, so there is one of it rather than two.
 
 ## Drift and small fixes
 
-- [ ] `cmdBigtop` in `src/cli.ts` and the `isMain` block in `bigtop/server.ts`
-      both resolve the rooms file, build the bigtop and print the banner, and
-      already differ (`??` against `||`). One startup function, both callers.
-- [ ] The browser resets its retry to 500ms on every open, so bozos in a
-      reserved room whose host crash-loops reconnect in lockstep at 500ms for
-      as long as it flaps. Jitter, and only reset once the ringmaster answered.
-- [ ] A browser waiting in a reserved room after its host left still shows the
-      last session's roster and outbox until the host is back.
-- [ ] Reloading the bigtop's rooms file on SIGHUP, so adding a room or changing
-      a key does not drop every other room.
-
-- [ ] `resolvePublic()` lives in `bigtop/server.ts` and is exported, but
-      `src/transport/local.ts` still strips `../` prefixes - the approach
-      the brain's transports doc calls guesswork next to containment being provable.
-      The URL parser makes it hard to reach today, which is not the same as it
-      being right. One helper, both transports.
-- [ ] `test/tmux.integration.test.ts` fails with `spawn tmux ENOENT` when tmux
-      is absent rather than skipping. That is 11 red tests on any machine that
-      does not have it, which is every CI runner by default.
-
-- [ ] Mode aliases are listed twice: `ALIASES` in `src/policy.ts` and
-      `MODE_ALIASES` in `src/cli.ts`. One list, imported by the CLI.
-- [ ] `resolveCloudflared`'s comment in `src/tunnel.ts` says anything on PATH
-      wins; the code checks `node_modules/.bin` and `~/.cloudflared/bin` first.
-      Decide which is meant and make the other agree.
-- [ ] `deploy/README.md` installs and rebuilds with `npm ci`, which fails: the
-      repo has a `pnpm-lock.yaml` and no `package-lock.json`.
+- [ ] The uplink's TLS client is read on one thread and written on another
+      (`zig/src/uplink.zig`). The two halves keep separate state, the split
+      std's HTTP client relies on too, except when the bigtop sends a TLS
+      KeyUpdate: the reading half then answers on the writing half's stream.
+      Rare in practice; one lock around the writes closes it.
+- [ ] Deleting `dist/` after a build makes the next bare `zig build` fail a
+      stale cache check on the old asset name, until `mise run build`
+      regenerates `dist/web`. The embed step should depend on the directory,
+      not on the files it listed.
+- [ ] The server's own websocket client code (the uplink, in `server.zig`) and
+      zavatta's (`zavatta.zig`) are the same handshake and framing written
+      twice. One `WsClient`.
 
 ## History labelled by bozo
 
 **S.** The [ledger](brain/features/ledger.md) knows who sent each delivered
 message and when it landed. Label the history panel's user turns with it.
 
-*Risk.* Do not match on the transcript text: `normalize()` in `src/policy.ts`
-collapses whitespace before injection, so a turn and its submission differ.
-Match on order and time from the `delivered` rows instead.
+*Risk.* Do not match on the transcript text: `normalize()` in
+`zig/src/policy.zig` collapses whitespace before injection, so a turn and its
+submission differ. Match on order and time from the `delivered` rows instead.
 
-*Touches:* `src/ringmaster.ts`, `src/transcript.ts`, `web/client.ts`.
+*Touches:* `zig/src/server.zig`, `zig/src/transcript.zig`, `web/client.ts`.
 
 ## `--cols` and `--rows`
 
-**S.** Geometry is hardcoded at 200x50 in `tmux.newSession` until a client
-attaches, and there is no flag.
+**S.** Geometry is fixed at 200x50 in the server's `Config`, and there is no
+flag. With the PTY in the server this is now only a flag and a resize: no
+`window-size manual` to fight.
 
-Fitting automatically to the smallest connected bozo is the larger version and
-needs `window-size manual`, because tmux otherwise resizes to whatever attaches.
-Worth doing only once someone complains.
+Fitting automatically to the smallest connected bozo is the larger version:
+`TIOCSWINSZ` on the PTY, `Terminal.resize`, and a `resize` message to every
+bozo.
 
-*Touches:* `src/tmux.ts`, `src/cli.ts`.
+*Touches:* `zig/src/cli.zig`, `zig/src/server.zig`, `zig/src/pty.zig`.
 
 ## Session replay
 
-**L.** `pane.raw` already holds the entire byte stream. Timestamp the frames,
-keep the file on stop instead of unlinking it, and `c2c replay` gives an
-asciinema-style playback: something to hand to someone who was not there.
+**L.** The server sees every byte claude prints. Timestamp them into a file
+kept on stop, and `c2c replay` gives an asciinema-style playback: something to
+hand to someone who was not there.
 
 *Why.* The mirror is live-only. This is also the largest change in what the
 product is, from "share a session" to "share what happened".
 
-*Risk.* `pane.raw` is transient by design, and it holds everything that was ever
-on screen, secrets included. Retention has to be opt-in, and rotation at 8MB
-currently discards history rather than rolling it.
+*Risk.* It holds everything that was ever on screen, secrets included.
+Retention has to be opt-in, capped, and rolled rather than discarded.
 
-*Touches:* `src/panestream.ts`, `src/ringmaster.ts` (`#rotatePaneFile`),
-`src/cli.ts`, `web/`.
+*Touches:* `zig/src/server.zig` (`readPane`), `zig/src/cli.zig`, `web/`.
 
 ## Order
 

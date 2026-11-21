@@ -9,6 +9,55 @@ than adding to it.
 
 ## [Unreleased]
 
+The server is rewritten in Zig on ghostty's terminal core, and tmux is gone.
+This breaks an existing checkout (decision 0013): there is no `c2c attach`
+and no prefix keys any more, and `c2c` is now a binary built by
+`mise run build`, not a node script.
+
+### Changed
+
+- **One binary, no tmux.** `zig/zig-out/bin/c2c` owns claude's terminal itself,
+  reads the screen from libghostty's cells, and embeds the web client. Nothing
+  to install to run it: no node, no tmux. node, pnpm and zig 0.17.1 are build
+  tools, pinned in `mise.toml`. `mise run install` links the binary.
+- **The host is the whiteface.** `c2c host` always prints the whiteface link,
+  `c2c invite` reprints it, and `c2c ctl` and `c2c say` cover a shell. The tmux
+  prefix keys, the status line and the tmux notices are gone with tmux.
+- **`c2c restart` resurrects.** claude ends with the old server and comes back
+  as `claude --resume <session>`, its conversation intact, with the links,
+  tunnel, lane and both queues kept as before. A running tool call and an open
+  dialog are lost. Crash recovery works the same way.
+- A held message names its reason on the first attempt; the drain outbox used
+  to wait up to 15s before saying why.
+- `c2c bigtop` is the same binary, with the client embedded: deploying one is
+  copying a file. The container is built in three stages and carries no tmux
+  and no source.
+
+### Added
+
+- **Channel push for agents.** zavatta declares Claude Code's `claude/channel`
+  capability and pushes lane lines from others, claude's replies and dialogs
+  as they happen, coalesced to one notification every 2s. Off with
+  `--no-push`. An agent used to hear of them only when it thought to ask.
+- zavatta can join over `wss`, through a tunnel or bigtop link.
+- `c2c invite` prints the whiteface link too, and `c2c attach` says what
+  replaced it.
+
+### Fixed
+
+- Named keys are encoded for the terminal's current modes. claude turns on the
+  kitty keyboard protocol once it reads input, and keys sent in the old
+  encoding could arrive as text.
+- Keys and deliveries wait for the pane to stop drawing first: claude draws
+  its trust dialog before it reads input, and a key sent in that window was
+  dropped, leaving Enter on `No, exit`.
+
+### Removed
+
+- `c2c attach`, the prefix keys and the tmux status line.
+- The node server, the node bigtop (`dist/bigtop/server.js`) and the
+  `c2c` entry in `package.json`.
+
 ## [0.3.6] - 2026-11-13
 
 ### Added
