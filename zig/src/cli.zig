@@ -369,3 +369,20 @@ pub fn log(init: std.process.Init, args: []const [:0]const u8) !void {
     }
     try sys.writeAll(1, out.items);
 }
+
+pub fn bigtop(init: std.process.Init, args: []const [:0]const u8) !void {
+    var port: u16 = 8080;
+    var bind: []const u8 = init.environ_map.get("BIND") orelse "0.0.0.0";
+    if (init.environ_map.get("PORT")) |p| port = std.fmt.parseInt(u16, p, 10) catch port;
+    var i: usize = 0;
+    while (i + 1 < args.len) : (i += 1) {
+        if (std.mem.eql(u8, args[i], "--port")) {
+            i += 1;
+            port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, args[i], "--bind")) {
+            i += 1;
+            bind = args[i];
+        }
+    }
+    try @import("bigtop.zig").Bigtop.run(init.gpa, bind, port);
+}
