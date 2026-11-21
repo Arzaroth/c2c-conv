@@ -7,9 +7,11 @@ const Named = struct { key: Key, utf8: []const u8 = "", codepoint: u21 = 0, ctrl
 
 const NAMES = std.StaticStringMap(Named).initComptime(.{
     .{ "Enter", Named{ .key = .enter } },
-    .{ "Esc", Named{ .key = .escape } },
+    .{ "Escape", Named{ .key = .escape } },
     .{ "Up", Named{ .key = .arrow_up } },
     .{ "Down", Named{ .key = .arrow_down } },
+    .{ "Left", Named{ .key = .arrow_left } },
+    .{ "Right", Named{ .key = .arrow_right } },
     .{ "Tab", Named{ .key = .tab } },
     .{ "BTab", Named{ .key = .tab, .shift = true } },
     .{ "BSpace", Named{ .key = .backspace } },
@@ -18,6 +20,12 @@ const NAMES = std.StaticStringMap(Named).initComptime(.{
     .{ "1", Named{ .key = .digit_1, .utf8 = "1", .codepoint = '1' } },
     .{ "2", Named{ .key = .digit_2, .utf8 = "2", .codepoint = '2' } },
     .{ "3", Named{ .key = .digit_3, .utf8 = "3", .codepoint = '3' } },
+    .{ "4", Named{ .key = .digit_4, .utf8 = "4", .codepoint = '4' } },
+    .{ "5", Named{ .key = .digit_5, .utf8 = "5", .codepoint = '5' } },
+    .{ "6", Named{ .key = .digit_6, .utf8 = "6", .codepoint = '6' } },
+    .{ "7", Named{ .key = .digit_7, .utf8 = "7", .codepoint = '7' } },
+    .{ "8", Named{ .key = .digit_8, .utf8 = "8", .codepoint = '8' } },
+    .{ "9", Named{ .key = .digit_9, .utf8 = "9", .codepoint = '9' } },
 });
 
 // tmux encoded named keys against the pane's modes; claude turns on cursor-key
@@ -56,4 +64,13 @@ test "ctrl keys under the kitty protocol claude pushes" {
     try std.testing.expectEqualStrings("\x1b[117;5u", try encode(&t, "C-u", &buf));
     try std.testing.expectEqualStrings("1", try encode(&t, "1", &buf));
     try std.testing.expectEqualStrings("\r", try encode(&t, "Enter", &buf));
+}
+
+test "every key the gate allows has an encoding" {
+    var t: vt.Terminal = try .init(std.testing.io, std.testing.allocator, .{ .cols = 80, .rows = 24 });
+    defer t.deinit(std.testing.allocator);
+    var buf: [32]u8 = undefined;
+    for (@import("policy.zig").ALLOWED_KEYS) |name| {
+        try std.testing.expect((try encode(&t, name, &buf)).len > 0);
+    }
 }
