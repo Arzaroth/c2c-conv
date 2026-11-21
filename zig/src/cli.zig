@@ -1,0 +1,225 @@
+const std = @import("std");
+const c = @import("c");
+
+const sys = @import("sys.zig");
+const policy = @import("policy.zig");
+const Server = @import("server.zig").Server;
+
+const Options = struct {
+    session: []const u8 = "c2c",
+    port: u16 = 7331,
+    bind: []const u8 = "127.0.0.1",
+    token: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    mode: policy.Mode = .gallery,
+    rest: std.ArrayList([]const u8) = .empty,
+    passthrough: std.ArrayList([]const u8) = .empty,
+};
+
+fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
+    var o: Options = .{};
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const eql = std.mem.eql;
+        if (eql(u8, a, "--")) {
+            for (args[i + 1 ..]) |p| try o.passthrough.append(arena, p);
+            break;
+        } else if (eql(u8, a, "--session") or eql(u8, a, "-s")) {
+            i += 1;
+            o.session = args[i];
+        } else if (eql(u8, a, "--port") or eql(u8, a, "-p")) {
+            i += 1;
+            o.port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (eql(u8, a, "--bind")) {
+            i += 1;
+            o.bind = args[i];
+        } else if (eql(u8, a, "--token")) {
+            i += 1;
+            o.token = args[i];
+        } else if (eql(u8, a, "--cwd")) {
+            i += 1;
+            o.cwd = args[i];
+        } else if (eql(u8, a, "--yolo")) {
+            o.mode = .yolo;
+        } else if (eql(u8, a, "--mode")) {
+            i += 1;
+            o.mode = try policy.asMode(args[i]);
+        } else if (eql(u8, a, "--no-attach")) {
+            // There is no attach: the host is always the whiteface.
+        } else {
+            try o.rest.append(arena, a);
+        }
+    }
+    return o;
+}
+
+fn stateDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map, session: []const u8) ![]const u8 {
+    const home = env.get("HOME") orelse return error.NoHome;
+    return std.fmt.allocPrint(arena, "{s}/.c2c-conv/{s}", .{ home, session });
+}
+
+fn fileExists(path: [:0]const u8) bool {
+    return c.access(path.ptr, c.F_OK) == 0;
+}
+
+pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const o = try parse(arena, args);
+    const dir = try stateDir(arena, init.environ_map, o.session);
+    sys.mkdirs(dir, 0o700);
+
+    const ctl_path = try std.fmt.allocPrintSentinel(arena, "{s}/control.sock", .{dir}, 0);
+    if (sys.connectUnix(ctl_path)) |fd| {
+        _ = c.close(fd);
+        std.debug.print("session \"{s}\" is already running - c2c stop -s {s} first\n", .{ o.session, o.session });
+        std.process.exit(1);
+    } else |_| {}
+
+    const meta = try std.fmt.allocPrintSentinel(arena, "{s}/ringmaster.json", .{dir}, 0);
+    _ = c.unlink(meta.ptr);
+
+    const token_hex = sys.randomHex(16);
+    const wf_hex = sys.randomHex(16);
+    const token = o.token orelse try arena.dupe(u8, &token_hex);
+    const whiteface = try arena.dupe(u8, &wf_hex);
+
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    try argv.append(arena, "claude");
+    for (o.passthrough.items) |p| try argv.append(arena, (try arena.dupeSentinel(u8, p, 0)).ptr);
+    try argv.append(arena, null);
+
+    const cwd = if (o.cwd) |d| try arena.dupeSentinel(u8, d, 0) else blk: {
+        var buf: [4096]u8 = undefined;
+        const got = c.getcwd(&buf, buf.len) orelse return error.NoCwd;
+        break :blk try arena.dupeSentinel(u8, std.mem.span(got), 0);
+    };
+
+    const pid = c.fork();
+    if (pid < 0) return error.ForkFailed;
+    if (pid == 0) {
+        _ = c.setsid();
+        const log = try std.fmt.allocPrintSentinel(arena, "{s}/ringmaster.log", .{dir}, 0);
+        const fd = c.open(log.ptr, c.O_WRONLY | c.O_CREAT | c.O_APPEND, @as(c_uint, 0o600));
+        const devnull = c.open("/dev/null", c.O_RDONLY, @as(c_uint, 0));
+        if (devnull >= 0) _ = c.dup2(devnull, 0);
+        if (fd >= 0) {
+            _ = c.dup2(fd, 1);
+            _ = c.dup2(fd, 2);
+        }
+        Server.run(init.gpa, init.io, .{
+            .session = o.session,
+            .state_dir = dir,
+            .port = o.port,
+            .bind = o.bind,
+            .token = token,
+            .whiteface = whiteface,
+            .mode = o.mode,
+            .cwd = cwd,
+            .argv = argv.items,
+        }) catch |err| {
+            std.debug.print("[ringmaster] failed: {s}\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        std.process.exit(0);
+    }
+
+    var tries: usize = 0;
+    while (!fileExists(meta) and tries < 150) : (tries += 1) {
+        var status: c_int = 0;
+        if (c.waitpid(pid, &status, c.WNOHANG) == pid) break;
+        _ = c.usleep(100_000);
+    }
+    if (!fileExists(meta)) {
+        std.debug.print("ringmaster failed to start - see {s}/ringmaster.log\n", .{dir});
+        std.process.exit(1);
+    }
+    var out: [1024]u8 = undefined;
+    const text = try std.fmt.bufPrint(&out,
+        \\c2c - session "{s}" is live
+        \\
+        \\  bozos       http://{s}:{d}/?t={s}
+        \\  whiteface   http://{s}:{d}/?t={s}&w={s}
+        \\
+    , .{ o.session, o.bind, o.port, token, o.bind, o.port, token, whiteface });
+    try sys.writeAll(1, text);
+}
+
+// Sends one request and returns the reply line, or null when nothing listens.
+fn request(arena: std.mem.Allocator, dir: []const u8, json: []const u8) !?[]const u8 {
+    const ctl_path = try std.fmt.allocPrint(arena, "{s}/control.sock", .{dir});
+    const fd = sys.connectUnix(ctl_path) catch return null;
+    defer _ = c.close(fd);
+    try sys.writeAll(fd, json);
+    try sys.writeAll(fd, "\n");
+    var reply: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (std.mem.indexOfScalar(u8, reply.items, '\n') == null) {
+        var fds = [_]c.struct_pollfd{.{ .fd = fd, .events = c.POLLIN, .revents = 0 }};
+        if (c.poll(&fds, 1, 10_000) <= 0) return error.Timeout;
+        const n = c.read(fd, &buf, buf.len);
+        if (n <= 0) break;
+        try reply.appendSlice(arena, buf[0..@intCast(n)]);
+    }
+    const end = std.mem.indexOfScalar(u8, reply.items, '\n') orelse reply.items.len;
+    return reply.items[0..end];
+}
+
+pub fn stop(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const o = try parse(arena, args);
+    const dir = try stateDir(arena, init.environ_map, o.session);
+    if (try request(arena, dir, "{\"cmd\":\"stop\"}")) |_| {
+        const ctl_path = try std.fmt.allocPrintSentinel(arena, "{s}/control.sock", .{dir}, 0);
+        var tries: usize = 0;
+        while (fileExists(ctl_path) and tries < 100) : (tries += 1) _ = c.usleep(50_000);
+    }
+    var out: [256]u8 = undefined;
+    try sys.writeAll(1, try std.fmt.bufPrint(&out, "stopped \"{s}\"\n", .{o.session}));
+}
+
+pub fn ctl(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const o = try parse(arena, args);
+    const dir = try stateDir(arena, init.environ_map, o.session);
+    const sub = if (o.rest.items.len > 0) o.rest.items[0] else "status";
+    const rest = if (o.rest.items.len > 1) o.rest.items[1..] else &.{};
+    const json = try controlRequest(arena, sub, rest) orelse {
+        std.debug.print("unknown or incomplete command: ctl {s}\n", .{sub});
+        std.process.exit(2);
+    };
+    const reply = try request(arena, dir, json) orelse {
+        std.debug.print("no session \"{s}\" is running\n", .{o.session});
+        std.process.exit(1);
+    };
+    try sys.writeAll(1, reply);
+    try sys.writeAll(1, "\n");
+    if (std.mem.indexOf(u8, reply, "\"ok\":false") != null) std.process.exit(1);
+}
+
+fn controlRequest(arena: std.mem.Allocator, sub: []const u8, args: []const []const u8) !?[]const u8 {
+    const eql = std.mem.eql;
+    const simple = [_][]const u8{ "status", "list", "approve-all", "deny-all", "approve-next", "deny-next", "outbox", "cancel-all", "who" };
+    for (simple) |s| if (eql(u8, sub, s)) return try std.json.Stringify.valueAlloc(arena, .{ .cmd = sub }, .{});
+    const ided = [_][]const u8{ "approve", "deny", "cancel", "bump" };
+    for (ided) |s| if (eql(u8, sub, s)) {
+        if (args.len == 0) return null;
+        return try std.json.Stringify.valueAlloc(arena, .{ .cmd = sub, .id = args[0] }, .{});
+    };
+    if (eql(u8, sub, "mode")) {
+        if (args.len == 0) return null;
+        return try std.json.Stringify.valueAlloc(arena, .{ .cmd = sub, .mode = args[0] }, .{});
+    }
+    if (eql(u8, sub, "say")) {
+        return try std.json.Stringify.valueAlloc(arena, .{ .cmd = sub, .text = try std.mem.join(arena, " ", args) }, .{});
+    }
+    if (eql(u8, sub, "kick")) {
+        if (args.len == 0) return null;
+        return try std.json.Stringify.valueAlloc(arena, .{ .cmd = sub, .who = args[0] }, .{});
+    }
+    if (eql(u8, sub, "trust")) {
+        if (args.len < 2) return null;
+        return try std.json.Stringify.valueAlloc(arena, .{ .cmd = sub, .who = args[0], .mode = args[1] }, .{});
+    }
+    return null;
+}

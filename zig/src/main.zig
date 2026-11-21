@@ -6,7 +6,6 @@ test {
     _ = @import("policy.zig");
     _ = @import("outbox.zig");
     _ = @import("ws.zig");
-    _ = @import("sys.zig");
     _ = @import("lane.zig");
     _ = @import("server.zig");
 }
@@ -14,7 +13,18 @@ test {
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     const sub = if (args.len > 1) args[1] else "";
-    if (std.mem.eql(u8, sub, "spike")) return @import("spike.zig").run(init, args[2..]);
-    std.debug.print("usage: c2c spike [--cols N] [--rows N] --script FILE [-- command...]\n", .{});
+    const rest = if (args.len > 2) args[2..] else &.{};
+    const cli = @import("cli.zig");
+    if (std.mem.eql(u8, sub, "host")) return cli.host(init, rest);
+    if (std.mem.eql(u8, sub, "stop")) return cli.stop(init, rest);
+    if (std.mem.eql(u8, sub, "ctl")) return cli.ctl(init, rest);
+    if (std.mem.eql(u8, sub, "spike")) return @import("spike.zig").run(init, rest);
+    std.debug.print(
+        \\usage: c2c host [--session S] [--port P] [--bind H] [--token T] [--cwd D] [--yolo] [-- claude args]
+        \\       c2c ctl <command> [args] [--session S]
+        \\       c2c stop [--session S]
+        \\       c2c spike [--cols N] [--rows N] --script FILE [-- command...]
+        \\
+    , .{});
     std.process.exit(2);
 }
