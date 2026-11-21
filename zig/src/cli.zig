@@ -259,9 +259,13 @@ pub fn restart(init: std.process.Init, args: []const [:0]const u8) !void {
     }
     if (fileExists(ctl_path)) {
         if (metaPid(arena, meta_path)) |pid| {
-            std.debug.print("the ringmaster (pid {d}) did not hand over, killing it\n", .{pid});
-            _ = c.kill(pid, c.SIGKILL);
-            _ = c.usleep(300_000);
+            // After a crash the pid in ringmaster.json may belong to anything
+            // by now: only a c2c server is killed.
+            if (isServer(pid)) {
+                std.debug.print("the ringmaster (pid {d}) did not hand over, killing it\n", .{pid});
+                _ = c.kill(pid, c.SIGKILL);
+                _ = c.usleep(300_000);
+            }
         }
     }
 
@@ -308,6 +312,25 @@ pub fn restart(init: std.process.Init, args: []const [:0]const u8) !void {
         snap.outbox.len,
     });
     try sys.writeAll(1, out.items);
+}
+
+// The server is forked from c2c host or c2c restart without exec, so its
+// command line is theirs.
+fn isServer(pid: c.pid_t) bool {
+    if (pid <= 0 or c.kill(pid, 0) != 0) return false;
+    var path_buf: [64]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&path_buf, "/proc/{d}/cmdline", .{pid}, 0) catch return false;
+    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+    if (fd < 0) return false;
+    defer _ = c.close(fd);
+    var buf: [4096]u8 = undefined;
+    const n = c.read(fd, &buf, buf.len);
+    if (n <= 0) return false;
+    var args = std.mem.splitScalar(u8, buf[0..@intCast(n)], 0);
+    const argv0 = args.next() orelse return false;
+    if (!std.mem.eql(u8, std.fs.path.basename(argv0), "c2c")) return false;
+    const sub = args.next() orelse return false;
+    return std.mem.eql(u8, sub, "host") or std.mem.eql(u8, sub, "restart") or std.mem.eql(u8, sub, "resume");
 }
 
 fn metaPid(arena: std.mem.Allocator, path: [:0]const u8) ?c.pid_t {
