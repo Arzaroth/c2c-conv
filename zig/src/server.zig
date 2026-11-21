@@ -11,6 +11,7 @@ const policy = @import("policy.zig");
 const outbox = @import("outbox.zig");
 const Lane = @import("lane.zig").Lane;
 const Pty = @import("pty.zig").Pty;
+const web = @import("web.zig");
 
 pub const Config = struct {
     session: []const u8,
@@ -503,7 +504,7 @@ pub const Server = struct {
             if (std.ascii.eqlIgnoreCase(name, "upgrade") and std.ascii.eqlIgnoreCase(value, "websocket")) upgrade = true;
             if (std.ascii.eqlIgnoreCase(name, "sec-websocket-key")) key = value;
         }
-        if (!upgrade) return self.refuse(conn, "404 Not Found");
+        if (!upgrade) return self.serve(conn, request_line, target);
 
         var token_buf: [256]u8 = undefined;
         const token = queryParam(target, "t", &token_buf) orelse "";
@@ -523,6 +524,29 @@ pub const Server = struct {
         defer self.gpa.free(leftover);
         conn.request.clearAndFree(self.gpa);
         if (leftover.len > 0) self.feedFrames(conn, leftover);
+    }
+
+    // The client, out of the binary. Only names the table holds can be served,
+    // so there is no path to contain.
+    fn serve(self: *Server, conn: *Conn, request_line: []const u8, target: []const u8) void {
+        const get = std.mem.startsWith(u8, request_line, "GET ");
+        if (!get and !std.mem.startsWith(u8, request_line, "HEAD ")) return self.refuse(conn, "405 Method Not Allowed");
+        const path_end = std.mem.indexOfAny(u8, target, "?#") orelse target.len;
+        const name = std.mem.trimStart(u8, target[0..path_end], "/");
+        const body = web.find(name) orelse {
+            const text = if (web.empty()) "the client is not built: run mise run build, then zig build\n" else "not found\n";
+            return self.respond(conn, "404 Not Found", "text/plain; charset=utf-8", text, get);
+        };
+        self.respond(conn, "200 OK", web.contentType(name), body, get);
+    }
+
+    fn respond(self: *Server, conn: *Conn, status: []const u8, content_type: []const u8, body: []const u8, with_body: bool) void {
+        const head = std.fmt.allocPrint(self.gpa, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nCache-Control: no-cache, no-store, must-revalidate\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len }) catch return self.drop(conn);
+        defer self.gpa.free(head);
+        conn.out.appendSlice(self.gpa, head) catch return self.drop(conn);
+        if (with_body) conn.out.appendSlice(self.gpa, body) catch return self.drop(conn);
+        conn.closing = true;
+        self.flush(conn);
     }
 
     fn bozoCount(self: *Server) usize {

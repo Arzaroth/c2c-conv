@@ -21,6 +21,8 @@ pub fn build(b: *std.Build) void {
         mod.addImport("ghostty-vt", dep.module("ghostty-vt"));
     }
 
+    mod.addImport("web", webModule(b, b.option([]const u8, "web", "The built client to embed, relative to zig/") orelse "../dist/web"));
+
     const exe = b.addExecutable(.{ .name = "c2c", .root_module = mod });
     b.installArtifact(exe);
 
@@ -31,4 +33,26 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.addTest(.{ .root_module = mod });
     b.step("test", "Run the unit tests").dependOn(&b.addRunArtifact(tests).step);
+}
+
+// The client vite built, embedded file by file. vite hashes the asset names,
+// so the table is generated from whatever the directory holds at build time;
+// a missing directory embeds nothing and the server says how to build it.
+fn webModule(b: *std.Build, dir: []const u8) *std.Build.Module {
+    const io = b.graph.io;
+    const files = b.addWriteFiles();
+    var index: std.ArrayList(u8) = .empty;
+    index.appendSlice(b.allocator, "pub const files = [_]struct { []const u8, []const u8 }{\n") catch @panic("OOM");
+    if (b.root.openDir(io, dir, .{ .iterate = true })) |root| {
+        var walker = root.walk(b.allocator) catch @panic("OOM");
+        defer walker.deinit();
+        while (walker.next(io) catch null) |entry| {
+            if (entry.kind != .file) continue;
+            const rel = b.dupe(entry.path);
+            _ = files.addCopyFile(b.path(b.pathJoin(&.{ dir, rel })), b.pathJoin(&.{ "files", rel }));
+            index.print(b.allocator, "    .{{ \"{s}\", @embedFile(\"files/{s}\") }},\n", .{ rel, rel }) catch @panic("OOM");
+        }
+    } else |_| {}
+    index.appendSlice(b.allocator, "};\n") catch @panic("OOM");
+    return b.createModule(.{ .root_source_file = files.add("web.zig", index.items) });
 }
