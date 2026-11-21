@@ -41,7 +41,7 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
             o.session = args[i];
         } else if (eql(u8, a, "--port") or eql(u8, a, "-p")) {
             i += 1;
-            o.port = try std.fmt.parseInt(u16, args[i], 10);
+            o.port = std.fmt.parseInt(u16, args[i], 10) catch die("--port must be a port number, not \"{s}\"", .{args[i]});
         } else if (eql(u8, a, "--bind")) {
             i += 1;
             o.bind = args[i];
@@ -55,10 +55,10 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
             o.mode = .yolo;
         } else if (eql(u8, a, "--mode")) {
             i += 1;
-            o.mode = try policy.asMode(args[i]);
+            o.mode = policy.asMode(args[i]) catch die("--mode must be gallery or yolo, not \"{s}\"", .{args[i]});
         } else if (eql(u8, a, "--outbox")) {
             i += 1;
-            o.outbox = std.meta.stringToEnum(outbox.Mode, args[i]) orelse return error.UnknownOutboxMode;
+            o.outbox = std.meta.stringToEnum(outbox.Mode, args[i]) orelse die("--outbox must be drain or through, not \"{s}\"", .{args[i]});
         } else if (eql(u8, a, "--bigtop") or eql(u8, a, "--broker")) {
             i += 1;
             o.bigtop = args[i];
@@ -97,6 +97,11 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
     return o;
 }
 
+fn die(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print(fmt ++ "\n", args);
+    std.process.exit(1);
+}
+
 fn stateDir(arena: std.mem.Allocator, env: *const std.process.Environ.Map, session: []const u8) ![]const u8 {
     const home = env.get("HOME") orelse return error.NoHome;
     return std.fmt.allocPrint(arena, "{s}/.c2c-conv/{s}", .{ home, session });
@@ -121,6 +126,19 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
 
     const meta = try std.fmt.allocPrintSentinel(arena, "{s}/ringmaster.json", .{dir}, 0);
     _ = c.unlink(meta.ptr);
+
+    // A bigtop refuses a short token, and the uplink would retry forever with
+    // nothing on screen saying why.
+    if (o.token) |t| if (t.len < 8) die("--token must be at least 8 characters: it is the only thing protecting the session", .{});
+    // Caught here rather than by the server after the fork, which would only
+    // point at a log: a second shared session hits it every time.
+    if (sys.listenTcp(o.bind, o.port)) |fd| {
+        _ = c.close(fd);
+    } else |err| switch (err) {
+        error.AddressInUse => die("port {d} is already in use - pick another with -p", .{o.port}),
+        error.BadHost => die("--bind takes an IPv4 address, not \"{s}\"", .{o.bind}),
+        else => {},
+    }
 
     const token_hex = sys.randomHex(16);
     const wf_hex = sys.randomHex(16);
@@ -150,7 +168,8 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
         .tunnel = o.tunnel,
         .cloudflared = try @import("tunnel.zig").resolve(arena, init.environ_map, cwd),
     });
-    try printLinks(arena, dir, o.session, "is live", o.tunnel);
+    try printInvite(arena, dir, .{ .session = o.session, .what = "is live", .wants_tunnel = o.tunnel, .mode = o.mode, .outbox_mode = o.outbox });
+    noteDialog(arena, dir);
 }
 
 const Meta = struct {
@@ -171,24 +190,117 @@ fn readMeta(arena: std.mem.Allocator, dir: []const u8) ?Meta {
     return std.json.parseFromSliceLeaky(Meta, arena, buf[0..@intCast(n)], .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch null;
 }
 
+const Shown = struct {
+    session: []const u8,
+    what: []const u8,
+    wants_tunnel: bool = false,
+    mode: ?policy.Mode = null,
+    outbox_mode: ?outbox.Mode = null,
+};
+
 // The links as the server wrote them, waiting for a tunnel's URL when one was
 // asked for: cloudflared takes a few seconds to announce it.
 fn printLinks(arena: std.mem.Allocator, dir: []const u8, session: []const u8, what: []const u8, wants_tunnel: bool) !void {
+    try printInvite(arena, dir, .{ .session = session, .what = what, .wants_tunnel = wants_tunnel });
+}
+
+fn printInvite(arena: std.mem.Allocator, dir: []const u8, shown: Shown) !void {
     var meta = readMeta(arena, dir) orelse return error.NoMeta;
     var tries: usize = 0;
-    while (wants_tunnel and meta.tunnel == null and tries < 60) : (tries += 1) {
+    while (shown.wants_tunnel and meta.tunnel == null and tries < 60) : (tries += 1) {
         _ = c.usleep(500_000);
         meta = readMeta(arena, dir) orelse meta;
     }
+    const local = try parseLocal(arena, meta.url);
     var out: std.ArrayList(u8) = .empty;
-    try out.print(arena, "c2c - session \"{s}\" {s}\n\n", .{ session, what });
-    if (meta.tunnel) |t| try out.print(arena, "  tunnel      {s}\n", .{t});
-    if (meta.bigtop) |b| try out.print(arena, "  bigtop      {s}\n", .{b.url});
-    try out.print(arena, "  local       {s}\n", .{meta.url});
-    try out.print(arena, "  whiteface   {s}\n    (your own link: it gives approve, deny and the mode switch - keep it to yourself)\n", .{meta.whitefaceUrl});
-    if (wants_tunnel and meta.tunnel == null) try out.appendSlice(arena, "\n  note: cloudflared has not reported a URL yet; c2c ctl status shows it once it has.\n");
-    try out.append(arena, '\n');
+    try out.print(arena, "c2c-conv {s} - session \"{s}\" {s}\n\n  how your bozo gets in:\n", .{ @import("version.zig").string, shown.session, shown.what });
+    if (meta.tunnel) |t| try out.print(arena, "    tunnel    {s}\n              a public cloudflared URL: anyone with the link can reach it\n", .{t});
+    if (meta.bigtop) |b| try out.print(arena, "    bigtop    {s}\n              works through NAT on both sides, nothing to forward\n", .{b.url});
+
+    const wide = std.mem.eql(u8, local.host, "0.0.0.0");
+    const loopback = std.mem.startsWith(u8, local.host, "127.") or std.mem.eql(u8, local.host, "localhost");
+    const forward_to = if (wide or loopback) "127.0.0.1" else local.host;
+    var host_buf: [256]u8 = undefined;
+    const hostname = if (c.gethostname(&host_buf, host_buf.len) == 0) std.mem.sliceTo(&host_buf, 0) else "this-machine";
+    const user = std.mem.span(c.getenv("USER") orelse @as([*c]u8, @constCast("you")));
+    try out.print(arena, "    ssh       ssh -N -L {d}:{s}:{d} {s}@{s}\n              then open http://127.0.0.1:{d}/?t={s}\n", .{ local.port, forward_to, local.port, user, hostname, local.port, local.token });
+
+    const tailnet = tailscaleAddress(arena);
+    if (wide) {
+        for (try lanAddresses(arena)) |address| {
+            const label = if (tailnet != null and std.mem.eql(u8, address, tailnet.?)) "tailscale" else "lan      ";
+            try out.print(arena, "    {s} http://{s}:{d}/?t={s}\n", .{ label, address, local.port, local.token });
+        }
+    } else if (!loopback) {
+        try out.print(arena, "    direct    {s}\n", .{meta.url});
+    }
+    if (loopback) if (tailnet) |t| try out.print(arena, "    tailscale rebind with --bind {s} to serve the tailnet directly\n", .{t});
+
+    try out.print(arena, "\n  your own link, which makes you the whiteface (keep it to yourself):\n    {s}\n    it gives you approve, deny, the mode switch and the keypad in the browser\n\n", .{meta.whitefaceUrl});
+    if (shown.outbox_mode) |m| try out.appendSlice(arena, if (m == .through) "  outbox      through - messages are typed into a working session, and claude queues them\n\n" else "  outbox      drain - one message at a time, each waits for the last turn to finish\n\n");
+    if (shown.mode != null) try out.appendSlice(arena, "  the clowns can talk to each other without claude hearing it:\n    c2c say \"...\"   post to the f2f lane; theirs show in the whiteface's f2f tab\n\n");
+    if (shown.mode == .yolo) try out.appendSlice(arena, "warning: in yolo. Any bozo with the link runs commands as you. Keep the link tight.\n\n");
+    if (!loopback and shown.mode != null) try out.print(arena, "warning: bound to {s}, so anyone who can reach this port and\n         guess the token can watch. Prefer ssh forwarding or --bigtop.\n\n", .{local.host});
+    if (shown.wants_tunnel and meta.tunnel == null) try out.appendSlice(arena, "note: cloudflared has not reported a URL yet; c2c invite prints it once it has.\n\n");
     try sys.writeAll(1, out.items);
+}
+
+const Local = struct { host: []const u8, port: u16, token: []const u8 };
+
+fn parseLocal(arena: std.mem.Allocator, url: []const u8) !Local {
+    _ = arena;
+    const rest = url[(std.mem.indexOf(u8, url, "://") orelse return error.BadUrl) + 3 ..];
+    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    const authority = rest[0..slash];
+    const colon = std.mem.lastIndexOfScalar(u8, authority, ':') orelse return error.BadUrl;
+    const t = std.mem.indexOf(u8, url, "t=") orelse return error.BadUrl;
+    const token_end = std.mem.indexOfScalarPos(u8, url, t, '&') orelse url.len;
+    return .{ .host = authority[0..colon], .port = try std.fmt.parseInt(u16, authority[colon + 1 ..], 10), .token = url[t + 2 .. token_end] };
+}
+
+// Only addresses that are listening: a socket bound to one address does not
+// answer on the others, so these are listed for a 0.0.0.0 bind alone.
+fn lanAddresses(arena: std.mem.Allocator) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    var head: ?*c.struct_ifaddrs = null;
+    if (c.getifaddrs(&head) != 0) return list.items;
+    defer c.freeifaddrs(head);
+    var it = head;
+    while (it) |ifa| : (it = ifa.ifa_next) {
+        const addr = ifa.ifa_addr orelse continue;
+        if (addr.*.sa_family != c.AF_INET or ifa.ifa_flags & c.IFF_LOOPBACK != 0) continue;
+        const in: *const c.struct_sockaddr_in = @ptrCast(@alignCast(addr));
+        var buf: [16]u8 = undefined;
+        const text = c.inet_ntop(c.AF_INET, &in.sin_addr, &buf, buf.len) orelse continue;
+        try list.append(arena, try arena.dupe(u8, std.mem.span(text)));
+    }
+    return list.items;
+}
+
+fn tailscaleAddress(arena: std.mem.Allocator) ?[]const u8 {
+    const pipe = c.popen("tailscale ip -4 2>/dev/null", "r") orelse return null;
+    defer _ = c.pclose(pipe);
+    var buf: [64]u8 = undefined;
+    const line = c.fgets(&buf, buf.len, pipe) orelse return null;
+    const text = std.mem.trim(u8, std.mem.span(line), " \r\n");
+    if (text.len == 0) return null;
+    return arena.dupe(u8, text) catch null;
+}
+
+// After host: a session that opens on a dialog (workspace trust, usually)
+// holds every message until it is answered, and with no attach the host
+// answers it from the whiteface keypad.
+fn noteDialog(arena: std.mem.Allocator, dir: []const u8) void {
+    var tries: usize = 0;
+    while (tries < 30) : (tries += 1) {
+        _ = c.usleep(200_000);
+        const reply = (request(arena, dir, "{\"cmd\":\"status\"}") catch null) orelse return;
+        if (std.mem.indexOf(u8, reply, "\"state\":\"dialog\"") != null) {
+            sys.writeAll(1, "note: the session is waiting on a dialog (workspace trust?).\n      answer it from your whiteface link's keypad - bozo messages are held until it clears.\n\n") catch {};
+            return;
+        }
+        if (std.mem.indexOf(u8, reply, "\"state\":\"prompt\"") != null) return;
+    }
 }
 
 fn claudeArgv(arena: std.mem.Allocator, resume_id: ?[]const u8, args: []const []const u8) ![]const ?[*:0]const u8 {
@@ -583,7 +695,7 @@ pub fn bigtop(init: std.process.Init, args: []const [:0]const u8) !void {
     if (init.environ_map.get("PORT")) |p| port = std.fmt.parseInt(u16, p, 10) catch port;
     var i: usize = 0;
     while (i + 1 < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--port")) {
+        if (std.mem.eql(u8, args[i], "--port") or std.mem.eql(u8, args[i], "-p")) {
             i += 1;
             port = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--bind")) {

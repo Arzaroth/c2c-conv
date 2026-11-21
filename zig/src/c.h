@@ -18,3 +18,5 @@
 #include <sys/un.h>
 #include <sqlite3.h>
 #include <stdio.h>
+#include <ifaddrs.h>
+#include <net/if.h>

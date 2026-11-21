@@ -1405,7 +1405,7 @@ pub const Server = struct {
             const l = self.links() catch return;
             defer l.deinit(self.gpa);
             const connected = if (self.uplink) |u| u.state == .open else false;
-            return self.replyJson(reply, .{ .ok = true, .session = self.cfg.session, .mode = self.policy.mode, .outboxMode = self.outbox.mode, .bozos = bozos, .pending = self.policy.list(), .outbox = self.outbox.list(), .url = l.url, .tunnel = l.tunnel, .whitefaceUrl = l.whitefaceUrl, .bigtop = if (l.bigtop) |b| .{ .url = b, .connected = connected } else null });
+            return self.replyJson(reply, .{ .ok = true, .session = self.cfg.session, .state = self.state, .mode = self.policy.mode, .outboxMode = self.outbox.mode, .bozos = bozos, .pending = self.policy.list(), .outbox = self.outbox.list(), .url = l.url, .tunnel = l.tunnel, .whitefaceUrl = l.whitefaceUrl, .bigtop = if (l.bigtop) |b| .{ .url = b, .connected = connected } else null });
         }
         if (eql(u8, cmd, "who")) {
             const bozos = self.roster() catch return self.replyError(reply, "out of memory");
