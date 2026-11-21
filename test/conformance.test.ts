@@ -371,3 +371,42 @@ scenario('the bigtop refuses a wrong token, a bad room and a second host', { big
   assert.equal(page.status, 200)
   assert.match(await page.text(), /<html/i)
 })
+
+async function tunnelOf(s: Session): Promise<string> {
+  for (let i = 0; i < 100; i++) {
+    const meta = await s.meta().catch(() => null)
+    if (meta?.tunnel) return meta.tunnel
+    await sleep(100)
+  }
+  throw new Error('no tunnel link in ringmaster.json')
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+scenario('a tunnel link is announced, and stop takes cloudflared down', { tunnel: true }, async (s) => {
+  const link = await tunnelOf(s)
+  assert.match(link, /^https:\/\/fake-\d+\.trycloudflare\.com\/\?t=/)
+  assert.equal(new URL(link).searchParams.get('t'), s.token)
+  assert.ok((await s.meta()).whitefaceUrl.startsWith(link.split('/?')[0]), 'the whiteface link is on the tunnel')
+  const pid = Number(link.match(/fake-(\d+)/)![1])
+  assert.ok(alive(pid))
+  await s.cli('stop', '--session', s.name)
+  for (let i = 0; i < 30 && alive(pid); i++) await sleep(100)
+  assert.equal(alive(pid), false, 'cloudflared died with the session')
+})
+
+scenario('restart keeps the same tunnel', { tunnel: true }, async (s) => {
+  const before = await tunnelOf(s)
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  await sleep(1500)
+  await s.cli('restart', '--session', s.name)
+  assert.equal(await tunnelOf(s), before, 'cloudflared was handed over, not restarted')
+})

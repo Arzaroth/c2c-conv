@@ -56,6 +56,7 @@ let sessions = 0
 
 export interface StartOptions {
   bigtop?: boolean
+  tunnel?: boolean
   yolo?: boolean
   outbox?: 'drain' | 'through'
   claudeArgs?: string[]
@@ -80,7 +81,7 @@ export class Session {
     return session
   }
 
-  async #start({ yolo = false, outbox, claudeArgs = [], bigtop = false }: StartOptions): Promise<void> {
+  async #start({ yolo = false, outbox, claudeArgs = [], bigtop = false, tunnel = false }: StartOptions): Promise<void> {
     this.#root = await mkdtemp('/tmp/c2c-')
     const home = join(this.#root, 'home')
     const bin = join(this.#root, 'bin')
@@ -88,6 +89,18 @@ export class Session {
     await Promise.all([mkdir(home), mkdir(bin), mkdir(tmux)])
     await writeFile(join(bin, 'claude'), `#!/bin/sh\nexec "${process.execPath}" "${FAKE}" "$@"\n`)
     await chmod(join(bin, 'claude'), 0o755)
+    // A cloudflared that announces a quick tunnel named after its own pid, and
+    // keeps its arguments visible the way the real one does.
+    await writeFile(join(bin, 'cloudflared'), [
+      '#!/bin/sh',
+      'echo "INF Requesting new quick Tunnel on trycloudflare.com..." >&2',
+      'sleep 0.3',
+      'echo "INF |  https://fake-$$.trycloudflare.com  |" >&2',
+      "trap 'exit 0' TERM",
+      'while :; do sleep 0.2; done',
+      '',
+    ].join('\n'))
+    await chmod(join(bin, 'cloudflared'), 0o755)
     await writeFile(this.#ctl, '')
 
     // A tmux server of its own: a session created on an already-running server
@@ -100,6 +113,7 @@ export class Session {
       TMUX: '',
       FAKE_CLAUDE_LOG: this.#log,
       FAKE_CLAUDE_CTL: this.#ctl,
+      C2C_CLOUDFLARED: join(bin, 'cloudflared'),
     }
     this.#port = await freePort()
     const via: string[] = []
@@ -112,7 +126,7 @@ export class Session {
     }
     await this.cli('host', '--no-attach', '--session', this.name, '--port', String(this.#port),
       '--token', this.token, '--cwd', this.#root, ...(yolo ? ['--yolo'] : []),
-      ...(outbox ? ['--outbox', outbox] : []), ...via, ...(claudeArgs.length ? ['--', ...claudeArgs] : []))
+      ...(outbox ? ['--outbox', outbox] : []), ...(tunnel ? ['--tunnel'] : []), ...via, ...(claudeArgs.length ? ['--', ...claudeArgs] : []))
     if (bigtop) {
       await until('the room to be claimed', 15_000, async () => {
         const health: any = await (await fetch(this.bigtopHttp("/healthz"))).json()
