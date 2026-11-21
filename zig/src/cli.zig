@@ -14,6 +14,9 @@ const Options = struct {
     cwd: ?[]const u8 = null,
     mode: policy.Mode = .gallery,
     outbox: outbox.Mode = .drain,
+    kinds: std.ArrayList([]const u8) = .empty,
+    grep: ?[]const u8 = null,
+    limit: i64 = 100,
     rest: std.ArrayList([]const u8) = .empty,
     passthrough: std.ArrayList([]const u8) = .empty,
 };
@@ -50,6 +53,19 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
         } else if (eql(u8, a, "--outbox")) {
             i += 1;
             o.outbox = std.meta.stringToEnum(outbox.Mode, args[i]) orelse return error.UnknownOutboxMode;
+        } else if (eql(u8, a, "--f2f")) {
+            try o.kinds.append(arena, "f2f");
+        } else if (eql(u8, a, "--kind")) {
+            i += 1;
+            var parts = std.mem.splitScalar(u8, args[i], ',');
+            while (parts.next()) |k| if (k.len > 0) try o.kinds.append(arena, k);
+        } else if (eql(u8, a, "--grep")) {
+            i += 1;
+            o.grep = args[i];
+        } else if (eql(u8, a, "-n") or eql(u8, a, "--limit")) {
+            i += 1;
+            o.limit = std.fmt.parseInt(i64, args[i], 10) catch 100;
+            if (o.limit <= 0) o.limit = 100;
         } else if (eql(u8, a, "--no-attach")) {
             // There is no attach: the host is always the whiteface.
         } else {
@@ -104,8 +120,8 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
     if (pid < 0) return error.ForkFailed;
     if (pid == 0) {
         _ = c.setsid();
-        const log = try std.fmt.allocPrintSentinel(arena, "{s}/ringmaster.log", .{dir}, 0);
-        const fd = c.open(log.ptr, c.O_WRONLY | c.O_CREAT | c.O_APPEND, @as(c_uint, 0o600));
+        const log_path = try std.fmt.allocPrintSentinel(arena, "{s}/ringmaster.log", .{dir}, 0);
+        const fd = c.open(log_path.ptr, c.O_WRONLY | c.O_CREAT | c.O_APPEND, @as(c_uint, 0o600));
         const devnull = c.open("/dev/null", c.O_RDONLY, @as(c_uint, 0));
         if (devnull >= 0) _ = c.dup2(devnull, 0);
         if (fd >= 0) {
@@ -229,4 +245,32 @@ fn controlRequest(arena: std.mem.Allocator, sub: []const u8, args: []const []con
         return try std.json.Stringify.valueAlloc(arena, .{ .cmd = sub, .who = args[0], .mode = args[1] }, .{});
     }
     return null;
+}
+
+pub fn log(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    const o = try parse(arena, args);
+    const dir = try stateDir(arena, init.environ_map, o.session);
+    const path = try std.fmt.allocPrintSentinel(arena, "{s}/ledger.sqlite", .{dir}, 0);
+    const rows = @import("ledger.zig").read(arena, path, .{ .kinds = o.kinds.items, .grep = o.grep, .limit = o.limit }) catch {
+        std.debug.print("no ledger for session \"{s}\" at {s}\n", .{ o.session, path });
+        std.process.exit(1);
+    };
+    var out: std.ArrayList(u8) = .empty;
+    for (rows) |row| {
+        var when: [32]u8 = undefined;
+        const secs: c.time_t = @intCast(@divFloor(row.at, 1000));
+        var tm: c.struct_tm = undefined;
+        _ = c.localtime_r(&secs, &tm);
+        const n = c.strftime(&when, when.len, "%Y-%m-%d %H:%M:%S", &tm);
+        try out.print(arena, "{s}  {s}", .{ when[0..n], row.kind });
+        if (row.kind.len < 9) try out.appendNTimes(arena, ' ', 9 - row.kind.len);
+        try out.append(arena, ' ');
+        if (row.ref) |r| try out.print(arena, "{s} ", .{r});
+        const who = row.who orelse "";
+        try out.appendSlice(arena, who);
+        if (row.text) |t| try out.print(arena, "{s}{s}", .{ if (who.len > 0) ": " else "", t });
+        try out.append(arena, '\n');
+    }
+    try sys.writeAll(1, out.items);
 }

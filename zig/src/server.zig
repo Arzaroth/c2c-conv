@@ -13,6 +13,7 @@ const Lane = @import("lane.zig").Lane;
 const Pty = @import("pty.zig").Pty;
 const web = @import("web.zig");
 const transcript = @import("transcript.zig");
+const ledger_mod = @import("ledger.zig");
 
 pub const Config = struct {
     session: []const u8,
@@ -156,6 +157,7 @@ pub const Server = struct {
     wf_token: []u8 = &.{},
     tail: transcript.Tail = undefined,
     tail_polled: i64 = 0,
+    ledger: ?ledger_mod.Ledger = null,
     running: bool = true,
     buf: [64 * 1024]u8 = undefined,
 
@@ -194,6 +196,11 @@ pub const Server = struct {
 
         self.pty = try Pty.spawnIn(cfg.argv, cfg.cwd, cfg.cols, cfg.rows);
         self.tail = .init(gpa, cfg.home, self.pty.pid);
+        if (self.path("ledger.sqlite")) |ledger_path| {
+            defer gpa.free(ledger_path);
+            self.ledger = ledger_mod.Ledger.open(ledger_path);
+        } else |_| {}
+        self.record(.{ .kind = .start, .who = "host", .text = "hosted" });
         sys.setNonBlocking(self.pty.master);
 
         try self.writeMeta();
@@ -215,6 +222,7 @@ pub const Server = struct {
         self.outbox.deinit();
         self.lane.deinit();
         self.tail.deinit();
+        if (self.ledger) |*l| l.close();
         self.gpa.free(self.token);
         self.gpa.free(self.wf_token);
     }
@@ -333,6 +341,10 @@ pub const Server = struct {
         if (!self.pane_alive) return;
         self.pane_alive = false;
         self.setState(.dead);
+    }
+
+    fn record(self: *Server, event: ledger_mod.Event) void {
+        if (self.ledger) |*l| l.record(event, clock.wallMs());
     }
 
     fn pollTranscript(self: *Server) void {
@@ -457,13 +469,24 @@ pub const Server = struct {
         const self: *Server = @ptrCast(@alignCast(ctx));
         switch (event) {
             .changed => self.broadcastJson(.{ .type = "outbox", .entries = self.outbox.list(), .mode = self.outbox.mode }),
-            .failed => |f| self.broadcastJson(.{ .type = "policy:held", .state = f.reason, .text = f.entry.text }),
-            .sent, .waiting => {},
+            .failed => |f| {
+                var ref: [16]u8 = undefined;
+                const text = std.fmt.allocPrint(self.gpa, "{s}: {s}", .{ holdText(f.reason), f.entry.text }) catch null;
+                defer if (text) |t| self.gpa.free(t);
+                self.record(.{ .kind = .failed, .who = f.entry.bozo, .ref = std.fmt.bufPrint(&ref, "o{d}", .{f.entry.id}) catch null, .text = text });
+                self.broadcastJson(.{ .type = "policy:held", .state = f.reason, .text = f.entry.text });
+            },
+            .sent => |e| {
+                var ref: [16]u8 = undefined;
+                self.record(.{ .kind = .delivered, .who = e.bozo, .ref = std.fmt.bufPrint(&ref, "o{d}", .{e.id}) catch null, .text = e.text });
+            },
+            .waiting => {},
         }
     }
 
     fn onPolicyEvent(ctx: *anyopaque, event: policy.Event) void {
         const self: *Server = @ptrCast(@alignCast(ctx));
+        self.recordPolicy(event);
         switch (event) {
             .queued => |p| if (self.whiteface_holder) |wf| self.sendJson(wf, .{ .type = "policy:queued", .id = p.id, .text = p.text, .bozo = p.bozo, .at = p.at }),
             .approved => |p| self.broadcastJson(.{ .type = "policy:approved", .id = p.id, .text = p.text, .bozo = p.bozo, .at = p.at }),
@@ -483,6 +506,36 @@ pub const Server = struct {
                 self.sendRoster();
             },
         }
+    }
+
+    fn recordPolicy(self: *Server, event: policy.Event) void {
+        var ref: [16]u8 = undefined;
+        switch (event) {
+            .sent => |e| self.record(.{ .kind = .sent, .who = e.bozo, .text = e.text }),
+            .queued, .approved, .denied => |p| self.record(.{
+                .kind = switch (event) {
+                    .queued => .held,
+                    .approved => .approved,
+                    else => .denied,
+                },
+                .who = p.bozo,
+                .ref = std.fmt.bufPrint(&ref, "#{d}", .{p.id}) catch null,
+                .text = p.text,
+            }),
+            .mode => |m| self.record(.{ .kind = .mode, .who = "host", .text = @tagName(m) }),
+            .trust => |t| self.record(.{
+                .kind = .trust,
+                .who = if (self.connById(t.bozo)) |conn| conn.name else null,
+                .bozo = t.bozo,
+                .text = if (t.mode) |m| @tagName(m) else "default",
+            }),
+            .key => {},
+        }
+    }
+
+    fn connById(self: *Server, id: []const u8) ?*Conn {
+        for (self.conns.items) |conn| if (std.mem.eql(u8, &conn.id, id)) return conn;
+        return null;
     }
 
     // Bozos.
@@ -642,6 +695,7 @@ pub const Server = struct {
             switch (self.policy.submitKey(name, conn.name, &conn.id, conn.whiteface)) {
                 .rejected, .refused => |reason| self.sendJson(conn, .{ .type = "key:refused", .key = name, .reason = reason }),
                 .send => |k| {
+                    self.record(.{ .kind = .key, .who = conn.name, .bozo = &conn.id, .text = k });
                     var buf: [64]u8 = undefined;
                     const bytes = keys.encode(&self.term, k, &buf) catch return;
                     self.pty.write(bytes) catch {};
@@ -650,6 +704,7 @@ pub const Server = struct {
         } else if (std.mem.eql(u8, kind, "f2f")) {
             const body = str(obj, "text") orelse return;
             const msg = (self.lane.say(conn.name, body, false, clock.wallMs()) catch return) orelse return;
+            self.record(.{ .kind = .f2f, .who = msg.from, .text = msg.text });
             self.broadcastJson(.{ .type = "f2f", .msg = msg, .nonce = str(obj, "nonce") });
         } else if (std.mem.eql(u8, kind, "name")) {
             const raw = str(obj, "name") orelse return;
@@ -710,6 +765,8 @@ pub const Server = struct {
         }
         if (!conn.hoinked) conn.since = clock.wallMs();
         conn.hoinked = true;
+        self.record(.{ .kind = .join, .who = conn.name, .bozo = &conn.id, .text = "local" });
+        if (whiteface != null) self.record(.{ .kind = .whiteface, .who = conn.name, .bozo = &conn.id, .text = if (refused) "refused" else "claimed" });
         const lane = self.lane.history();
         self.sendJson(conn, .{
             .type = "hoink",
@@ -815,7 +872,10 @@ pub const Server = struct {
         _ = c.close(conn.fd);
         if (self.whiteface_holder == conn) self.whiteface_holder = null;
         self.policy.forget(&conn.id);
-        if (conn.hoinked) self.sendRoster();
+        if (conn.hoinked) {
+            self.record(.{ .kind = .leave, .who = conn.name, .bozo = &conn.id });
+            self.sendRoster();
+        }
     }
 
     fn freeConn(self: *Server, conn: *Conn) void {
@@ -1012,12 +1072,14 @@ pub const Server = struct {
         if (eql(u8, cmd, "say")) {
             const body = str(obj, "text") orelse "";
             const msg = (self.lane.say("host", body, true, clock.wallMs()) catch null) orelse return self.replyError(reply, "nothing to say");
+            self.record(.{ .kind = .f2f, .who = "host", .text = msg.text });
             self.broadcastJson(.{ .type = "f2f", .msg = msg });
             return self.replyJson(reply, .{ .ok = true, .said = msg });
         }
         if (eql(u8, cmd, "kick")) {
             const who = str(obj, "who") orelse return self.replyError(reply, "who?");
             const conn = self.pick(who, reply) orelse return;
+            self.record(.{ .kind = .kick, .who = conn.name, .bozo = &conn.id });
             self.replyJson(reply, .{ .ok = true, .kicked = .{ .id = &conn.id, .name = conn.name } });
             self.sendJson(conn, .{ .type = "bye", .text = "the host closed your connection" });
             self.closeConn(conn);
@@ -1054,6 +1116,7 @@ pub const Server = struct {
             self.gpa.free(new_token);
             return self.replyError(reply, "out of memory");
         };
+        self.record(.{ .kind = .rotate, .who = "host" });
         self.gpa.free(self.token);
         self.gpa.free(self.wf_token);
         self.token = new_token;
@@ -1097,6 +1160,20 @@ pub const Server = struct {
     }
 };
 
+// Why a message is not going in, in words the person who sent it can act on.
+pub fn holdText(reason: outbox.HoldReason) []const u8 {
+    return switch (reason) {
+        .draft => "the host has an unsent draft in the prompt box",
+        .busy => "the session is still working",
+        .dialog => "the session is waiting on a dialog",
+        .@"copy-mode" => "the pane is in copy mode",
+        .unknown => "the session is not at a prompt",
+        .dead => "the pane is gone",
+        .@"error" => "the write failed",
+        .prompt => "the pane is prompt",
+    };
+}
+
 fn str(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = obj.get(key) orelse return null;
     return if (v == .string) v.string else null;
@@ -1106,7 +1183,7 @@ fn idOf(obj: std.json.ObjectMap) ?u32 {
     const v = obj.get("id") orelse return null;
     return switch (v) {
         .integer => |i| if (i > 0 and i <= std.math.maxInt(u32)) @intCast(i) else null,
-        .string => |s| std.fmt.parseInt(u32, std.mem.trimStart(u8, s, "#"), 10) catch null,
+        .string => |s| std.fmt.parseInt(u32, std.mem.trimStart(u8, s, "#oO"), 10) catch null,
         else => null,
     };
 }

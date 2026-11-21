@@ -10,6 +10,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    const sqlite = b.dependency("sqlite", .{});
+    c.addIncludePath(sqlite.path(""));
+
     const mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
@@ -17,6 +20,17 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     mod.addImport("c", c.createModule());
+    // The ledger's SQLite, compiled in (decision 0019): no threads, no
+    // extension loading, double-quoted strings are identifiers only.
+    mod.addCSourceFile(.{ .file = sqlite.path("sqlite3.c"), .flags = &.{
+        "-DSQLITE_THREADSAFE=0",
+        "-DSQLITE_OMIT_LOAD_EXTENSION",
+        "-DSQLITE_DQS=0",
+        "-DSQLITE_DEFAULT_MEMSTATUS=0",
+        "-DSQLITE_OMIT_DEPRECATED",
+        "-DSQLITE_OMIT_SHARED_CACHE",
+    } });
+    mod.addIncludePath(sqlite.path(""));
     if (b.lazyDependency("ghostty", .{})) |dep| {
         mod.addImport("ghostty-vt", dep.module("ghostty-vt"));
     }
