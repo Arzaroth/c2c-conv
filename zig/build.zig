@@ -60,10 +60,13 @@ fn webModule(b: *std.Build, dir: []const u8) *std.Build.Module {
     const files = b.addWriteFiles();
     var index: std.ArrayList(u8) = .empty;
     index.appendSlice(b.allocator, "pub const files = [_]struct { []const u8, []const u8 }{\n") catch @panic("OOM");
+    b.dependOnDirectoryContents(b.path(std.fs.path.dirname(dir) orelse "."));
     if (b.root.openDir(io, dir, .{ .iterate = true })) |root| {
+        b.dependOnDirectoryContents(b.path(dir));
         var walker = root.walk(b.allocator) catch @panic("OOM");
         defer walker.deinit();
         while (walker.next(io) catch null) |entry| {
+            if (entry.kind == .directory) b.dependOnDirectoryContents(b.path(b.pathJoin(&.{ dir, entry.path })));
             if (entry.kind != .file) continue;
             const rel = b.dupe(entry.path);
             _ = files.addCopyFile(b.path(b.pathJoin(&.{ dir, rel })), b.pathJoin(&.{ "files", rel }));
@@ -78,6 +81,7 @@ fn webModule(b: *std.Build, dir: []const u8) *std.Build.Module {
 // process bumps.
 fn packageVersion(b: *std.Build) []const u8 {
     const io = b.graph.io;
+    b.dependOnFileContents(b.path("../package.json"));
     const dir = b.root.openDir(io, "..", .{}) catch return "0.0.0";
     defer dir.close(io);
     const raw = dir.readFileAlloc(io, "package.json", b.allocator, .limited(1 << 20)) catch return "0.0.0";
