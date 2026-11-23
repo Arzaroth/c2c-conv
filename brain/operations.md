@@ -87,6 +87,11 @@ anywhere with `mise run build` (ReleaseSafe, linked against glibc only), copy
 update is the same copy and `systemctl restart c2c-bigtop`. Run by hand,
 `c2c bigtop` defaults to `0.0.0.0:8080`, or `$BIND` / `$PORT`.
 
+To serve only your own rooms, add `--rooms /etc/c2c-bigtop/rooms.json` to
+`ExecStart`: a JSON object of room name to room key, owned by the `c2c` user
+and created at mode 0600 (`deploy/README.md`). Adding a room or changing a key
+means restarting the bigtop; hosts and bozos reconnect on their own.
+
 TLS goes in front: `deploy/Caddyfile` and `deploy/nginx.conf` carry the two
 things a proxy must get right for websockets (pass the upgrade, do not time out
 idle connections), and `deploy/README.md` says which parts were tested against

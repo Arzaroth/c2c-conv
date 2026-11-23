@@ -39,6 +39,16 @@ the mirror; this is about readability, not concealment. The ringmaster keeps the
 last 500 entries (`MAX_HISTORY`) and sends them as `transcript:history` on join,
 then `transcript` per new entry.
 
+**Following a `/clear`.** `/clear` keeps the pane, the pid and the descriptor and
+writes a new session id into it, so a tail pinned to the file it found at start
+would go quiet for good. The descriptor is re-read every 3s (`FOLLOW_MS`); a new
+id drops the kept entries and opens the new file, and every bozo gets an empty
+`transcript:history` (the arrival message, so both clients already handle it)
+and a `notice` that the session was cleared. What came before is no longer in
+the session's context, so it is not the conversation any more. The snapshot
+takes the new id, and a [restart](restart.md) resumes the cleared session, not
+the old one.
+
 ## Never load-bearing
 
 The format is undocumented and drifts between CLI versions
@@ -51,7 +61,7 @@ pushed to the agent ([zavatta.md](zavatta.md)).
 
 ## Sources
 
-- `zig/src/transcript.zig` (`Tail`, `locate`, `poll`, `toEntry`, `projectSlug`, `MAX_HISTORY`)
+- `zig/src/transcript.zig` (`Tail`, `locate`, `poll`, `follow`, `FOLLOW_MS`, `toEntry`, `projectSlug`, `MAX_HISTORY`)
 - `zig/src/pty.zig` (`PARENT_SESSION`)
 - `zig/src/server.zig` (`pollTranscript`, `onTranscript`, `hoink`), `web/client.ts` (history panel)
-- `test/conformance.test.ts` ("the transcript reaches bozos live, and late joiners get its history", "claude is a session of its own, not a child of whoever ran c2c"; the suite hosts claude from a dotted `work.tree/` directory)
+- `test/conformance.test.ts` ("the transcript reaches bozos live, and late joiners get its history", "claude is a session of its own, not a child of whoever ran c2c", "a cleared session takes the history with it, and a restart resumes the new one"; the suite hosts claude from a dotted `work.tree/` directory)

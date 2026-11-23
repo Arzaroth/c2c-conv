@@ -168,6 +168,25 @@ reach the other. Run one anywhere with `c2c bigtop` (the same binary,
 [deploy/README.md](deploy/README.md) for a server). Your bozo opens
 `https://bigtop.example.com/r/standup?t=<token>` and installs nothing.
 
+To keep a fixed address for a session that runs somewhere else, reserve its
+room on the bigtop. The rooms file maps each room to a **room key**, which only
+the host presents; the link token stays the host's own:
+
+```sh
+(umask 077; printf '{"standup": "%s"}\n' "$(openssl rand -hex 16)" > rooms.json)
+c2c bigtop --rooms rooms.json                     # on the reachable box
+
+# wherever claude runs; the key can also come from C2C_ROOM_KEY
+c2c host --bigtop wss://bigtop.example.com --room standup \
+  --room-key <the key from rooms.json> --token a-long-secret-token
+```
+
+The bigtop then serves only the rooms in the file, and nobody without the key
+can claim one, link holders included. A reserved room outlives its host: pin
+`--token` and the link never changes, and once the host has been there, bozos
+who open it while it is away wait and are let in when it comes back.
+`c2c ctl rotate` works as anywhere else.
+
 Details and wire protocol in [brain/architecture/transports.md](brain/architecture/transports.md).
 
 ## What happened
@@ -370,7 +389,7 @@ for people you would hand your actual keyboard to.
 
 | | |
 |---|---|
-| `c2c host [-s NAME] [-p PORT] [--bind ADDR] [--cwd DIR] [--tunnel] [--yolo \| --mode M] [--outbox drain\|through] [--bigtop URL] [--room NAME] [--token SECRET] [-- args]` | start a shared session |
+| `c2c host [-s NAME] [-p PORT] [--bind ADDR] [--cwd DIR] [--tunnel] [--yolo \| --mode M] [--outbox drain\|through] [--bigtop URL] [--room NAME] [--room-key KEY] [--token SECRET] [-- args]` | start a shared session |
 | `c2c invite [-s NAME]` | print the links again, the whiteface one included |
 | `c2c say <text>` | post a line to the f2f lane |
 | `c2c ctl <status\|list\|mode M\|approve ID\|deny ID\|approve-next\|deny-next\|approve-all\|deny-all>` | host control |
@@ -381,7 +400,7 @@ for people you would hand your actual keyboard to.
 | `c2c restart [-s NAME]` | a new ringmaster for the running session: same links and tunnel, claude resumed |
 | `c2c stop [-s NAME]` | tear it down |
 | `c2c zavatta [-s NAME] [--url URL] [--name WHO] [--no-push]` | join a session as an AI bozo, over MCP |
-| `c2c bigtop [-p\|--port PORT] [--bind ADDR]` | run a bigtop |
+| `c2c bigtop [-p\|--port PORT] [--bind ADDR] [--rooms FILE]` | run a bigtop, optionally serving only reserved rooms |
 | `c2c version` | which release this binary is |
 
 State lives in `~/.c2c-conv/<session>/`: the control socket, the log, the
@@ -402,10 +421,19 @@ which would otherwise take itself for a child and save no transcript.
 
 ## Scrollback
 
-The mirror is the screen, and the screen is what fits. Everything above it - the
-tool output, the diffs, the error you scrolled past - is in the **scrollback**
-tab: a snapshot of the screen plus its history, which you can scroll, page
-through and refresh.
+The **scrollback** tab is a snapshot of the screen plus whatever the server has
+kept above it, which you can scroll, page through and refresh.
+
+**How far back it reaches depends on what the session is running, and against
+claude the answer is nowhere.** An ordinary program's lines scroll into history;
+a program that draws full screen, which is what claude does, runs on the
+terminal's alternate screen, where nothing is kept. So the snapshot of a claude
+session is the screen and nothing above it: the tab says so and greys out the
+paging rather than offering buttons with nothing to move. The conversation
+itself is in the **history** tab, which is built from the transcript and does
+not depend on the screen at all. The tab still earns its place: the snapshot is
+the whole screen at readable size, and it holds still while the mirror keeps
+repainting.
 
 It is deliberately a separate surface rather than scrollback on the live mirror.
 The mirror renders a byte stream that positions its cursor relative to a fixed
@@ -413,7 +441,7 @@ grid, so anything that scrolls it puts every later redraw a row off. A snapshot
 cannot do that: it is taken when you open the tab, and stops being live the
 moment it arrives. `refresh` takes another one.
 
-A snapshot reaches back at most 10000 lines.
+For a program that does scroll, a snapshot reaches back at most 10000 lines.
 
 ## The f2f lane
 
@@ -522,7 +550,10 @@ It waits in the outbox, and everyone can see why:
 
 Clear or send the draft, answer the dialog, and the queue drains on its own -
 nobody has to resend. Only a dead session or a failed write loses a message, and
-both are loud on every surface. The outbox holds fifty; when it is full, an
+both are loud on every surface. So does one more case: text that reached the
+box but whose Enter did not send it, if a second Enter does not either. It
+fails as **typed but never went in**, with the text still in the box, where the
+keypad's Enter finishes it; retrying would read it as a draft and wait forever. The outbox holds fifty; when it is full, an
 approve leaves the message held and says so, and `approve-all` releases only
 what fits.
 

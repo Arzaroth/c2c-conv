@@ -22,10 +22,11 @@ Every write is nonblocking into a per-connection backlog that the loop flushes
 on `POLLOUT`; a bozo that stops reading is dropped once its backlog passes
 16MB, rather than holding pane bytes for it forever.
 
-A closed socket ignores what its peer sends, drops its buffers, and is destroyed
-`CLOSE_GRACE_MS` (2s) after the close frame. Ending only the write side used to
-leave a peer that never closed its own holding the socket indefinitely, still
-parsed, outside every map and cap.
+A closing connection parses nothing more and is closed as soon as its close
+frame is flushed; one whose peer stops reading goes with the backlog cap or the
+bigtop's heartbeat. The TS server ended only its write side, and a peer that
+never closed its own held the socket indefinitely, still parsed, outside every
+map and cap (fixed there in 0.3.6).
 
 ## Messages
 

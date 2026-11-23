@@ -3,18 +3,30 @@
 What is left, and why each thing is worth doing. Grounded in the code as it
 stands after the Zig server replaced the TS one and tmux.
 
-Done since v0.3.5 (unreleased): the server is one Zig binary on libghostty-vt
-with the client embedded and no tmux; the host is the whiteface; `c2c restart`
-resurrects claude with `--resume`; zavatta pushes lane lines, replies and
-dialogs over Claude Code channels and can dial `wss`; the container, CI and the
-bigtop deploy run the binary. The drift items listed at v0.3.5 went with the
-TS server: `src/transport/local.ts` and its `../` stripping (the client is now
+Done since v0.3.6 (unreleased): the server is one Zig binary on libghostty-vt
+with the client embedded and no tmux, and 0.3.6's reserved rooms, waiting
+bozos, `/clear` following, unsubmitted detection and full-screen scrollback
+came across to it; the host is the whiteface; `c2c restart` resurrects claude
+with `--resume`; zavatta pushes lane lines, replies and dialogs over Claude Code
+channels and can dial `wss`; the container, CI and the bigtop deploy run the
+binary. The drift items listed at v0.3.5 went with the TS server, and so did
+0.3.6's duplicated bigtop startup: `src/transport/local.ts` and its `../` stripping (the client is now
 served from an embedded table), the tmux integration test, the mode aliases
 listed twice, the cloudflared resolution comment and the bigtop README's
 `npm ci`.
 
 How the code works is in [brain/BRAIN.md](brain/BRAIN.md). It keeps no
 open-work list of its own, so there is one of it rather than two.
+
+## Drift and small fixes
+
+- [ ] The browser resets its retry to 500ms on every open, so bozos in a
+      reserved room whose host crash-loops reconnect in lockstep at 500ms for
+      as long as it flaps. Jitter, and only reset once the server answered.
+- [ ] A browser waiting in a reserved room after its host left still shows the
+      last session's roster and outbox until the host is back.
+- [ ] Reloading the bigtop's rooms file on SIGHUP, so adding a room or changing
+      a key does not drop every other room.
 
 ## History labelled by bozo
 

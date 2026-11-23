@@ -1,8 +1,9 @@
 # Scrollback
 
-The mirror is the pane, and the pane is what fits on screen. Everything above it
-(tool output, diffs, the error you scrolled past) is in the **scrollback** tab: a
-snapshot of the pane plus its history, which you can scroll, page and refresh.
+The mirror is the pane, and the pane is what fits on screen. The **scrollback**
+tab is a snapshot of the pane plus whatever the server's terminal kept above it,
+which you can scroll, page and refresh. Against claude that is nothing: claude
+draws full screen, on the alternate screen, which keeps no history.
 
 ## A snapshot, not a surface
 
@@ -21,6 +22,13 @@ names another number) and gets it as plain text from `c2c_scrollback`
 
 ## How far back
 
+Each reply says how much of it is above the fold: `history` (rows scrolled off
+the active screen) and `alternate` (`screen.history`). On the alternate screen
+`history` is 0 however many lines were asked for, so the snapshot is only ever
+the pane again. The web tab then says the pane is all there is and points at the
+history tab, and greys out the paging buttons rather than offering ones with
+nothing to move; zavatta opens its answer with `FULL_SCREEN_NOTE`.
+
 The ringmaster's own terminal keeps up to 10MB of scrollback, and a request is
 capped at `HISTORY_LIMIT` (10000) lines above the screen
 ([../architecture/pane.md](../architecture/pane.md)). The history lives in the
@@ -29,7 +37,7 @@ has drawn since; the history tab still has the whole conversation.
 
 ## Sources
 
-- `zig/src/screen.zig` (`scrollback`), `zig/src/zavatta.zig` (`SCROLLBACK_LINES`)
+- `zig/src/screen.zig` (`scrollback`, `history`), `zig/src/zavatta.zig` (`SCROLLBACK_LINES`, `FULL_SCREEN_NOTE`)
 - `zig/src/server.zig` (`onMessage` `scrollback`, `DEFAULT_SCROLLBACK`, `HISTORY_LIMIT`, `max_scrollback_bytes` in `run`)
-- `web/client.ts` (scrollback panel, the mirror's `scrollback: 0`)
-- `test/conformance.test.ts` ("scrollback reaches past the visible pane")
+- `web/client.ts` (scrollback panel, `applyScrollback`, the mirror's `scrollback: 0`)
+- `test/conformance.test.ts` ("scrollback reaches past the visible pane", "scrollback says when a full-screen pane kept no history")

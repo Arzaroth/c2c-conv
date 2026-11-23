@@ -23,6 +23,13 @@ and no prefix keys any more, and `c2c` is now a binary built by
 - **The host is the whiteface.** `c2c host` always prints the whiteface link,
   `c2c invite` reprints it, and `c2c ctl` and `c2c say` cover a shell. The tmux
   prefix keys, the status line and the tmux notices are gone with tmux.
+- **0.3.6 carries over.** Reserved bigtop rooms and the room key, bozos waiting
+  for their host, the history following a `/clear`, a message whose Enter did
+  not send it failing as `unsubmitted` after one more Enter, and the scrollback
+  saying when a full-screen pane kept nothing all work the same on the Zig
+  server. One difference: an agent waiting in a reserved room now answers its
+  MCP client meanwhile, its session tools saying the host is not there yet,
+  rather than holding the client until the host comes.
 - **`c2c restart` resurrects.** claude ends with the old server and comes back
   as `claude --resume <session>`, its conversation intact, with the links,
   tunnel, lane and both queues kept as before. A running tool call and an open

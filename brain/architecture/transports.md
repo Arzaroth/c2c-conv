@@ -172,13 +172,14 @@ A reserved room exists from startup and is never deleted:
 - **Bozos wait in it.** Once it has a token, a bozo holding it may connect
   while the host is away and gets `{"type":"notice","waiting":true}`. The web
   client shows the link as waiting rather than live (live means the ringmaster
-  answered a hoink), and zavatta stops its connect timeout.
+  answered a hoink), and zavatta stops its join timeout and serves its tools,
+  which say the host is not there yet.
 - **The host's arrival drops them.** Every waiting bozo is told `the host is
   here, joining` and closed, and reconnects 500ms later to hoink: the
   ringmaster answers nobody who has not hoinked to it, and whatever a waiting
   bozo said went nowhere. Zavatta treats that close as its way in rather than a
-  failure. The map is cleared before the sockets close (see `CLAUDE.md`, The
-  wire).
+  failure. Each is detached from the room before its socket closes, so the
+  host is never sent a `leave` for somebody who never joined.
 - **The host's departure** gives its bozos `host disconnected` and drops them
   as before; they reconnect and wait.
 
@@ -206,7 +207,8 @@ you control, behind TLS. Deployment:
 - `zig/src/server.zig` (`acceptConns`, `feedRequest`, `serve`, `sendFrame`,
   `broadcastJson`, `connectUplink`, `readUplink`, `downlink`, `uplinkClosed`,
   `startTunnel`, `pollTunnel`, `links`)
-- `zig/src/uplink.zig`, `zig/src/wsclient.zig`, `zig/src/bigtop.zig`, `zig/src/tunnel.zig`, `zig/src/web.zig`, `zig/src/sys.zig` (`listenTcp`)
+- `zig/src/uplink.zig` (`uplinkPath`, the room key), `zig/src/wsclient.zig`,
+  `zig/src/bigtop.zig` (`loadRooms`, `acceptHost`, `acceptBozo`), `zig/src/tunnel.zig`, `zig/src/web.zig`, `zig/src/sys.zig` (`listenTcp`)
 - `zig/src/cli.zig` (`launch`, `printLinks`, `bigtop`)
 - `types/protocol.d.ts` (`UplinkFrame`, `DownlinkFrame`)
 - `deploy/README.md`, `test/conformance.test.ts`

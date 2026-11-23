@@ -3,7 +3,8 @@
 ```sh
 c2c host [-s NAME] [-p PORT] [--bind ADDR] [--cwd DIR] [--tunnel]
          [--yolo | --mode gallery|yolo] [--outbox drain|through]
-         [--bigtop URL] [--room NAME] [--token SECRET] [-- claude args...]
+         [--bigtop URL] [--room NAME] [--room-key KEY] [--token SECRET]
+         [-- claude args...]
 ```
 
 - Forks the [ringmaster](../architecture/overview.md) into its own session,
@@ -53,7 +54,7 @@ Other commands:
 | `c2c log [-s NAME] [--f2f] [--kind K,K] [--grep TEXT] [-n N]` | what happened, from the [ledger](ledger.md), during or after the session |
 | `c2c restart [-s NAME]` (alias `resume`) | a new ringmaster with claude resumed, same links and tunnel, see [restart.md](restart.md) |
 | `c2c stop [-s NAME]` | end it: claude, the server, the snapshot, and a cloudflared a crashed ringmaster left behind |
-| `c2c bigtop [-p\|--port PORT] [--bind ADDR]` (alias `broker`) | run a bigtop, default `0.0.0.0:8080` or `$BIND` / `$PORT` |
+| `c2c bigtop [-p\|--port PORT] [--bind ADDR] [--rooms FILE]` (alias `broker`) | run a bigtop, default `0.0.0.0:8080` or `$BIND` / `$PORT`; `--rooms` (or `$C2C_BIGTOP_ROOMS`) serves only the reserved rooms in FILE |
 | `c2c zavatta` / `c2c mcp` | the MCP bozo, see [zavatta.md](zavatta.md) |
 | `c2c version` / `--version` | `package.json`'s version, baked in at build time |
 

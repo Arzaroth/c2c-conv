@@ -25,6 +25,12 @@
   state dir records the f2f lane, every message sent or held and who sent it
   ([../features/ledger.md](../features/ledger.md)). Never the token. Delete the
   file to forget a session.
+- **A room key** claims a reserved bigtop room's host side, and only that. It
+  lives in the bigtop's rooms file and with the host (`--room-key`,
+  `C2C_ROOM_KEY`, `snapshot.json`), never in a bozo link. A room's name is not
+  a secret: a closed bigtop answers 404 for a room it does not serve and 401
+  for a wrong key, so names can be probed but not claimed
+  ([transports.md](transports.md#reserved-rooms)).
 - **A tunnel can outlive its ringmaster**: a handover leaves it for the next
   one, and a crash leaves it forwarding to a dead port until `c2c stop` or
   `c2c restart`. Nothing answers behind it, but the URL is still public.

@@ -27,6 +27,12 @@ Vocabulary owned by the tools underneath is deliberately left alone.
 - **yolo** - the other mode. A bozo's text goes straight to the outbox and keys
   are allowed: they act as the host. Being "in the ring" means being in yolo.
   Avoid: ring as a mode name (an alias only), trusted mode.
+- **reserved room** - a bigtop room listed in its rooms file: only a host with
+  its room key claims it, it outlives its host, and bozos wait in it.
+  [architecture/transports.md](architecture/transports.md#reserved-rooms).
+  Avoid: static room, permanent room.
+- **room key** - the secret a host presents to claim a reserved room; never in
+  a bozo link. Avoid: host token, room password.
 - **room default** - the mode a bozo gets when the host has said nothing about
   them in particular. Set by `c2c ctl mode` or the whiteface's mode switch.
 - **handover** - the old ringmaster's half of `c2c restart`: on the `handover`

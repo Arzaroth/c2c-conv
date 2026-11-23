@@ -113,7 +113,7 @@ loads nothing from a CDN. Chosen over `ws` and a CDN-hosted xterm for supply
 chain surface and for a bigtop that deploys with no `node_modules`. Superseded
 by 0019.
 
-### 0016 A reserved room is claimed with its own key
+### 0021 A reserved room is claimed with its own key
 
 A reserved room outlives its host, so it spends time with nobody holding the
 host side, and whoever presents the right credential then gets it. The bozo

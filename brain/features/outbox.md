@@ -27,7 +27,14 @@ For the head of the queue, the ringmaster's loop:
    (`QUIET_MAX_MS`), so an animation that never stops does not hold the queue;
 3. holds with `draft` if the box has anything typed in it;
 4. marks the head as going in (`Outbox.begin`), types the text, sends Enter
-   150ms later, and settles once the box reads empty twice running, or after 5s.
+   150ms later, and settles once the box reads empty twice running;
+5. if 5s pass and the box still holds the head of the text (`screen.boxHolds`,
+   whitespace ignored), the Enter did not send it: one more bare Enter and
+   another 5s. Still there, or something else in the box, and it fails as
+   `unsubmitted` (`unsettled`). Retrying instead would read our own text as a
+   draft and hold behind it forever, and reporting it sent is the failure the
+   outbox exists to prevent. A box that cannot be found, and through mode,
+   settle as before.
 
 A hold is retried every 400ms (`RETRY_MS`); the head stays `waiting` with its
 reason and is broadcast only when that reason changes. The reason shows on the
@@ -51,8 +58,9 @@ The reason sits on the head's `outbox` entry, kept across retries:
 
 With no attach, a draft is whatever the whiteface's keypad or a yolo key left in
 the box, rather than a host at a terminal. Nobody has to resend: the queue
-drains on its own. Only a dead pane (`dead`) or a failed write (`error`) loses a
-message, as `policy:held` to everyone and a `failed` row in the
+drains on its own. Only a dead pane (`dead`), a failed write (`error`) or an
+Enter that never sent the text (`unsubmitted`, left in the box for the keypad's
+Enter) loses a message, as `policy:held` to everyone and a `failed` row in the
 [ledger](ledger.md).
 
 A dim suggested prompt in an empty box is not a draft and does not hold anything
@@ -74,6 +82,7 @@ Why it exists: [../decisions.md](../decisions.md#0004-a-cleared-message-is-never
 ## Sources
 
 - `zig/src/outbox.zig` (`Outbox`, `next`, `begin`, `finish`, `cancel`, `MAX_OUTBOX`, `RETRY_MS`, `HoldReason`)
-- `zig/src/server.zig` (`deliver`, `attempt`, `retry`, `settleHead`, `onOutboxEvent`, `holdText`, `QUIET_MS`, `QUIET_MAX_MS`, the `approve*` control commands)
+- `zig/src/screen.zig` (`boxHolds`)
+- `zig/src/server.zig` (`deliver`, `attempt`, `unsettled`, `retry`, `settleHead`, `onOutboxEvent`, `holdText`, `QUIET_MS`, `QUIET_MAX_MS`, the `approve*` control commands)
 - `web/client.ts` (outbox strip)
-- `test/conformance.test.ts` ("a message waits out a dialog instead of answering it", "a message never types over the host draft", "in through mode a message goes into a busy session", "a message is never released into a full outbox")
+- `test/conformance.test.ts` ("a message waits out a dialog instead of answering it", "a message never types over the host draft", "in through mode a message goes into a busy session", "a message is never released into a full outbox", "an Enter that did not send is pressed once more, then the message fails loudly")

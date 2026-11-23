@@ -27,7 +27,7 @@ is the MCP transport, so everything chatty goes to stderr.
 | tool | |
 |---|---|
 | `c2c_screen` | the session right now, as plain text: only what fits on screen |
-| `c2c_scrollback` | the screen plus what scrolled off it, as plain text (`lines` above the screen, default 500, capped at 10000 by the ringmaster, which adds the screen's rows) |
+| `c2c_scrollback` | the screen plus what scrolled off it, as plain text (`lines` above the screen, default 500, capped at 10000 by the ringmaster, which adds the screen's rows). A full-screen pane keeps none, and the answer opens with `FULL_SCREEN_NOTE` saying so |
 | `c2c_history` | the conversation, including turns from before it joined: numbered, a page of `limit` (default 20), `before` pages back |
 | `c2c_status` | connected or not, its own mode and the room default, pane state, its own messages still held or in the outbox, and who else is in the circus |
 | `c2c_send` | text for the session, through the gate; answers with where it went (`In the outbox`, `Queued as #4`, or why not) |
@@ -78,6 +78,12 @@ there. So zavatta declares the `claude/channel` capability and sends
   8s) and exits only on a `bye` or when stdin closes. A tool called in the gap
   says it is reconnecting; a `c2c_wait` in flight fails. It must join within
   10s of starting, or it exits.
+- **It waits in a reserved bigtop room.** The bigtop's `waiting` notice takes
+  it off the 10s join clock; it serves its tools meanwhile, and those that need
+  the session say the host is not in the room yet. The bigtop drops waiting
+  bozos when the host arrives, and zavatta takes that close as its way in,
+  reconnecting after 500ms
+  ([../architecture/transports.md](../architecture/transports.md#reserved-rooms)).
 - **It says how much there is.** A history page opens with `turns 481-500 of
   500` and where the older ones start; agents given a bare last-20 did not know
   there was more. Numbers count from the oldest turn the ringmaster still holds

@@ -117,6 +117,14 @@ room, bigtop rooms, request headers, control lines, each connection's send
 backlog. A new collection a bozo can add to gets a cap and a row in
 `brain/architecture/protocol.md`'s limits table.
 
+## A reserved room's host proves itself with the room key
+
+Never the token: every bozo holds it, a kicked one included, and a reserved
+room spends time with nobody on the host side (`brain/decisions.md` 0021). The
+bigtop detaches every bozo it closes from the room before closing it: the TS
+bigtop once reported waiting bozos it was dropping to the host that had just
+arrived, as a `leave` for someone who never joined.
+
 ## The wire
 
 `types/protocol.d.ts` is the one contract: `web/` compiles against it and the
