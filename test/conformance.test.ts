@@ -414,7 +414,7 @@ scenario('restart keeps the same tunnel', { tunnel: true }, async (s) => {
 scenario('zavatta offers an agent no host tools', {}, async (s) => {
   const agent = s.zavatta()
   const init = await agent.initialize()
-  assert.ok(init.capabilities.tools)
+  assert.ok(init.capabilities.tools && !Array.isArray(init.capabilities.tools), 'tools is an object')
   const { result } = await agent.request('tools/list')
   const names = result.tools.map((t: any) => t.name).sort()
   assert.deepEqual(names, ['c2c_f2f', 'c2c_history', 'c2c_press', 'c2c_say', 'c2c_screen', 'c2c_scrollback', 'c2c_send', 'c2c_status', 'c2c_wait'])
@@ -459,7 +459,8 @@ scenario('a channel push tells the agent about the lane without being asked', {}
   await bob.ready()
   const agent = s.zavatta()
   const init = await agent.initialize()
-  assert.ok(init.capabilities.experimental?.['claude/channel'], 'the channel capability is declared')
+  const channel = init.capabilities.experimental?.['claude/channel']
+  assert.ok(channel && !Array.isArray(channel), 'the channel capability is declared, as an object')
   assert.ok(init.instructions)
   bob.send({ type: 'f2f', text: 'heads up, do not deploy', nonce: 'n' })
   for (let i = 0; i < 60 && !agent.notifications.length; i++) await sleep(100)

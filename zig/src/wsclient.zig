@@ -119,3 +119,72 @@ pub const WsClient = struct {
         }
     }
 };
+
+const Recorder = struct {
+    opened: *bool,
+    texts: *std.ArrayList(u8),
+
+    pub fn onOpen(r: Recorder) void {
+        r.opened.* = true;
+    }
+
+    pub fn onText(r: Recorder, text: []const u8) void {
+        r.texts.appendSlice(std.testing.allocator, text) catch unreachable;
+    }
+};
+
+fn testPair() ![2]c_int {
+    var pair: [2]c_int = undefined;
+    if (c.socketpair(c.AF_UNIX, c.SOCK_STREAM, 0, &pair) != 0) return error.SocketPairFailed;
+    sys.setNonBlocking(pair[0]);
+    return pair;
+}
+
+test "the handshake answer, a frame in the same read, and a ping answered" {
+    const gpa = std.testing.allocator;
+    const pair = try testPair();
+    defer _ = c.close(pair[1]);
+    var client: WsClient = .{ .target = .{ .tls = false, .host = "h", .port = 80, .prefix = "" }, .fd = pair[0], .state = .handshake };
+    defer client.deinit(gpa);
+
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+    try wire.appendSlice(gpa, "HTTP/1.1 101 Switching Protocols\r\n\r\n");
+    var hb: [10]u8 = undefined;
+    try wire.appendSlice(gpa, ws.header(&hb, .text, 2));
+    try wire.appendSlice(gpa, "hi");
+    try wire.appendSlice(gpa, ws.header(&hb, .ping, 1));
+    try wire.appendSlice(gpa, "p");
+    try sys.writeAll(pair[1], wire.items);
+
+    var opened = false;
+    var texts: std.ArrayList(u8) = .empty;
+    defer texts.deinit(gpa);
+    var buf: [1024]u8 = undefined;
+    try client.read(gpa, &buf, Recorder{ .opened = &opened, .texts = &texts });
+    try std.testing.expect(opened);
+    try std.testing.expectEqual(.open, client.state);
+    try std.testing.expectEqualStrings("hi", texts.items);
+
+    var got: [64]u8 = undefined;
+    const n = c.read(pair[1], &got, got.len);
+    var server: ws.Parser = .{};
+    defer server.deinit(gpa);
+    try server.feed(gpa, got[0..@intCast(n)]);
+    try std.testing.expect((try server.next(gpa)).? == .pong);
+}
+
+test "a refused handshake keeps its status line" {
+    const gpa = std.testing.allocator;
+    const pair = try testPair();
+    defer _ = c.close(pair[1]);
+    var client: WsClient = .{ .target = .{ .tls = false, .host = "h", .port = 80, .prefix = "" }, .fd = pair[0], .state = .handshake };
+    defer client.deinit(gpa);
+    try sys.writeAll(pair[1], "HTTP/1.1 401 bad token\r\nX: y\r\n\r\n");
+    var opened = false;
+    var texts: std.ArrayList(u8) = .empty;
+    var buf: [1024]u8 = undefined;
+    try std.testing.expectError(error.Refused, client.read(gpa, &buf, Recorder{ .opened = &opened, .texts = &texts }));
+    try std.testing.expect(!opened);
+    try std.testing.expectEqualStrings("HTTP/1.1 401 bad token", client.refusal());
+}
