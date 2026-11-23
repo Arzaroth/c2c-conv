@@ -14,6 +14,10 @@ const version = @import("version.zig");
 // Serialised as {}: an empty anonymous literal is a tuple, which std.json writes as [].
 const Empty = struct {};
 
+// claude draws full screen and keeps nothing above it: without this an agent
+// asking for what scrolled off would take the screen for all of it.
+pub const FULL_SCREEN_NOTE = "(a full-screen pane keeps no history: this is only what is on screen now. The conversation is in c2c_history.)";
+
 pub const WAIT_MS = 60_000;
 pub const MAX_WAIT_MS = 300_000;
 const ANSWER_MS = 8_000;
@@ -162,7 +166,7 @@ fn oneLine(comptime text: []const u8) []const u8 {
 
 const TOOLS_SRC =
     \\[{"name":"c2c_screen","description":"The shared Claude Code session as it looks right now, as plain text: only what fits on screen. c2c_scrollback has what scrolled off it.","inputSchema":{"type":"object","properties":{}}},
-    \\{"name":"c2c_scrollback","description":"The session screen plus what scrolled off the top of it, as plain text: tool output, diffs, errors. The terminal-side view; c2c_history is the readable conversation.","inputSchema":{"type":"object","properties":{"lines":{"type":"number","description":"Lines above the screen to include (default 500, max 10000)"}}}},
+    \\{"name":"c2c_scrollback","description":"The session screen plus what scrolled off the top of it, as plain text: tool output, diffs, errors. A full-screen program such as claude keeps no history, and then this is only the screen and says so. c2c_history is the readable conversation.","inputSchema":{"type":"object","properties":{"lines":{"type":"number","description":"Lines above the screen to include (default 500, max 10000)"}}}},
     \\{"name":"c2c_history","description":"The conversation in the shared session so far: who said what, and which tools were used. Covers turns from before you joined. Turns are numbered; pass before to page further back.","inputSchema":{"type":"object","properties":{"limit":{"type":"number","description":"How many turns (default 20)"},"before":{"type":"number","description":"Only turns numbered below this one (default: up to the latest)"}}}},
     \\{"name":"c2c_status","description":"Whether you are connected, what you yourself may do (gallery or yolo), who else is in the circus, and what the session is doing.","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"c2c_send","description":"Send a message to the shared session. In gallery mode it waits for the host to release it; in yolo it goes straight in. You cannot release your own messages.","inputSchema":{"type":"object","properties":{"text":{"type":"string","description":"What to say to the session"}},"required":["text"]}},
@@ -741,10 +745,17 @@ pub const Zavatta = struct {
                 },
                 .scrollback => if (eql(u8, kind, "scrollback")) {
                     const plain = plainScreen(self.gpa, str(obj, "data") orelse "") catch null;
-                    answer = if (plain) |pl| (if (pl.len > 0) pl else blk: {
+                    const text = if (plain) |pl| (if (pl.len > 0) pl else blk: {
                         self.gpa.free(pl);
                         break :blk self.gpa.dupe(u8, "(the session screen is empty)") catch null;
                     }) else null;
+                    const alternate = if (obj.get("alternate")) |v| v == .bool and v.bool else false;
+                    const history: i64 = if (obj.get("history")) |v| (if (v == .integer) v.integer else 0) else 0;
+                    answer = text;
+                    if (text) |t| if (alternate and history == 0) {
+                        answer = std.fmt.allocPrint(self.gpa, "{s}\n\n{s}", .{ FULL_SCREEN_NOTE, t }) catch null;
+                        self.gpa.free(t);
+                    };
                 },
                 .submit => {
                     if (eql(u8, kind, "accepted")) {

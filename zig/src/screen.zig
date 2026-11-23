@@ -115,6 +115,18 @@ pub fn scrollback(gpa: std.mem.Allocator, t: *vt.Terminal, wanted: usize) ![]u8 
     return gpa.dupe(u8, all[start..]);
 }
 
+// Rows scrolled off the top of the active screen, and whether that screen is
+// the alternate one, where a full-screen program runs and nothing is kept.
+pub const History = struct { size: usize, alternate: bool };
+
+pub fn history(t: *vt.Terminal) History {
+    const pages = &t.screens.active.pages;
+    return .{
+        .size = pages.total_rows -| pages.rows,
+        .alternate = t.screens.active_key == .alternate,
+    };
+}
+
 fn startsWithAfterSpace(line: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), prefix);
 }

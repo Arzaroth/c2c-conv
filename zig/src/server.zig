@@ -919,7 +919,8 @@ pub const Server = struct {
             // them; the screen comes with them.
             const data = screen.scrollback(self.gpa, &self.term, asked + self.cfg.rows) catch return;
             defer self.gpa.free(data);
-            self.sendJson(conn, .{ .type = "scrollback", .data = data, .cols = self.cfg.cols, .rows = self.cfg.rows, .lines = std.mem.count(u8, data, "\n") + 1 });
+            const kept = screen.history(&self.term);
+            self.sendJson(conn, .{ .type = "scrollback", .data = data, .cols = self.cfg.cols, .rows = self.cfg.rows, .lines = std.mem.count(u8, data, "\n") + 1, .history = kept.size, .alternate = kept.alternate });
         } else if (isWhitefaceCommand(kind)) {
             var reply: std.ArrayList(u8) = .empty;
             defer reply.deinit(self.gpa);
