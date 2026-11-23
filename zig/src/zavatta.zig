@@ -18,6 +18,7 @@ const Empty = struct {};
 // asking for what scrolled off would take the screen for all of it.
 pub const FULL_SCREEN_NOTE = "(a full-screen pane keeps no history: this is only what is on screen now. The conversation is in c2c_history.)";
 
+const JOIN_MS = 10_000;
 pub const WAIT_MS = 60_000;
 pub const MAX_WAIT_MS = 300_000;
 const ANSWER_MS = 8_000;
@@ -196,6 +197,9 @@ pub const Zavatta = struct {
     // In a reserved bigtop room whose host has not dialled in: off the join
     // clock, and the bigtop's drop when the host arrives is the way in.
     waiting: bool = false,
+    // Re-armed on every attempt: after a long wait, the reconnect the host's
+    // arrival causes gets its own 10s.
+    join_by: i64 = 0,
     ended: bool = false,
     retry_ms: i64 = RETRY_MIN_MS,
     next_try: i64 = 0,
@@ -243,9 +247,8 @@ pub const Zavatta = struct {
         sys.setNonBlocking(0);
 
         self.connect();
-        const deadline = clock.monoMs() + 10_000;
         while (!self.joined) {
-            if ((!self.waiting and clock.monoMs() > deadline) or self.ended) {
+            if ((!self.waiting and clock.monoMs() > self.join_by) or self.ended) {
                 std.debug.print("[c2c] could not join the session\n", .{});
                 std.process.exit(1);
             }
@@ -274,6 +277,7 @@ pub const Zavatta = struct {
 
     fn connect(self: *Zavatta) void {
         self.waiting = false;
+        self.join_by = clock.monoMs() + JOIN_MS;
         self.client.connect(self.gpa, self.io, self.path) catch return self.closed();
     }
 
