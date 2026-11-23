@@ -587,17 +587,19 @@ pub const Server = struct {
         }
     }
 
-    // The box never read empty. Through mode may not be drawing it at all, and
-    // a box that cannot be found says nothing stayed. Ours still in it: a bare
+    // The box never read empty. Through mode may not be drawing it at all. Ours
+    // still in it, at a prompt: a bare
     // Enter finishes it, cheaper and safer than typing it again on top. Retrying
     // instead would read our own text as a draft and hold behind it forever.
     fn unsettled(self: *Server, now: i64, again: bool) void {
         if (self.outbox.mode == .through) return self.settleHead(.ok);
         const entry = self.outbox.next() orelse return self.settleHead(.ok);
-        var snap = self.snapshot() orelse return self.settleHead(.ok);
+        var snap = self.snapshot() orelse return self.settleHead(.{ .fail = .unsubmitted });
         defer snap.deinit();
-        const box = snap.draft() orelse return self.settleHead(.ok);
-        if (!again and screen.boxHolds(box, entry.text)) {
+        const box = snap.draft();
+        // A dialog can sit under a box still showing our text, and an Enter
+        // there confirms whatever it has highlighted.
+        if (!again and snap.state() == .prompt and screen.boxHolds(box, entry.text)) {
             var buf: [32]u8 = undefined;
             const enter = keys.encode(&self.term, "Enter", &buf) catch "\r";
             self.pty.write(enter) catch return self.settleHead(.{ .fail = .@"error" });
