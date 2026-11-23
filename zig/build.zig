@@ -60,7 +60,17 @@ fn webModule(b: *std.Build, dir: []const u8) *std.Build.Module {
     const files = b.addWriteFiles();
     var index: std.ArrayList(u8) = .empty;
     index.appendSlice(b.allocator, "pub const files = [_]struct { []const u8, []const u8 }{\n") catch @panic("OOM");
-    b.dependOnDirectoryContents(b.path(std.fs.path.dirname(dir) orelse "."));
+    // The nearest directory that exists: declaring a missing one fails the
+    // configure step, and creating dist/ later has to be noticed.
+    var watch: []const u8 = std.fs.path.dirname(dir) orelse ".";
+    while (true) {
+        if (b.root.openDir(io, watch, .{})) |d| {
+            d.close(io);
+            break;
+        } else |_| watch = std.fs.path.dirname(watch) orelse ".";
+        if (std.mem.eql(u8, watch, ".")) break;
+    }
+    b.dependOnDirectoryContents(b.path(watch));
     if (b.root.openDir(io, dir, .{ .iterate = true })) |root| {
         b.dependOnDirectoryContents(b.path(dir));
         var walker = root.walk(b.allocator) catch @panic("OOM");
