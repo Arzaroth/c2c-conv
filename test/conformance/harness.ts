@@ -5,7 +5,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { appendFile, mkdtemp, readFile, rm, writeFile, mkdir, chmod } from 'node:fs/promises'
-import { createServer, type AddressInfo } from 'node:net'
+import { connect as connectTcp, createServer, type AddressInfo } from 'node:net'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
@@ -37,7 +37,7 @@ function freePort(): Promise<number> {
   })
 }
 
-async function until<T>(what: string, ms: number, probe: () => T | undefined | Promise<T | undefined>): Promise<T> {
+export async function until<T>(what: string, ms: number, probe: () => T | undefined | Promise<T | undefined>): Promise<T> {
   const deadline = Date.now() + ms
   for (;;) {
     const found = await probe()
@@ -51,6 +51,9 @@ let sessions = 0
 
 export interface StartOptions {
   bigtop?: boolean
+  // The bigtop serves only this session's room, from a rooms file, and the
+  // host brings the room key.
+  reserved?: boolean
   tunnel?: boolean
   yolo?: boolean
   outbox?: 'drain' | 'through'
@@ -69,7 +72,9 @@ export class Session {
   #agents: Agent[] = []
   #bigtop: ChildProcess | null = null
   #bigtopPort = 0
+  #hostArgs: string[] = []
   readonly room = `room${process.pid}x${sessions}`
+  readonly roomKey = `key${process.pid}${Date.now().toString(36)}`
 
   static async start(opts: StartOptions = {}): Promise<Session> {
     const session = new Session()
@@ -77,7 +82,8 @@ export class Session {
     return session
   }
 
-  async #start({ yolo = false, outbox, claudeArgs = [], bigtop = false, tunnel = false }: StartOptions): Promise<void> {
+  async #start({ yolo = false, outbox, claudeArgs = [], bigtop = false, reserved = false, tunnel = false }: StartOptions): Promise<void> {
+    if (reserved) bigtop = true
     this.#root = await mkdtemp('/tmp/c2c-')
     const home = join(this.#root, 'home')
     const bin = join(this.#root, 'bin')
@@ -118,19 +124,39 @@ export class Session {
     const via: string[] = []
     if (bigtop) {
       this.#bigtopPort = await freePort()
-      this.#bigtop = spawn(BIGTOP, ['bigtop', '--port', String(this.#bigtopPort), '--bind', '127.0.0.1'], { stdio: 'ignore', env: this.#env })
+      const rooms: string[] = []
+      if (reserved) {
+        await writeFile(this.roomsFile, JSON.stringify({ [this.room]: this.roomKey }), { mode: 0o600 })
+        rooms.push('--rooms', this.roomsFile)
+        via.push('--room-key', this.roomKey)
+      }
+      this.#bigtop = spawn(BIGTOP, ['bigtop', '--port', String(this.#bigtopPort), '--bind', '127.0.0.1', ...rooms], { stdio: 'ignore', env: this.#env })
       await until('the bigtop to listen', 10_000, async () => ((await fetch(this.bigtopHttp('/healthz')).catch(() => null))?.ok ? true : undefined))
       via.push('--bigtop', `ws://127.0.0.1:${this.#bigtopPort}`, '--room', this.room)
     }
-    await this.cli('host', '--no-attach', '--session', this.name, '--port', String(this.#port),
+    this.#hostArgs = ['host', '--no-attach', '--session', this.name, '--port', String(this.#port),
       '--token', this.token, '--cwd', cwd, ...(yolo ? ['--yolo'] : []),
-      ...(outbox ? ['--outbox', outbox] : []), ...(tunnel ? ['--tunnel'] : []), ...via, ...(claudeArgs.length ? ['--', ...claudeArgs] : []))
-    if (bigtop) {
-      await until('the room to be claimed', 15_000, async () => {
-        const health: any = await (await fetch(this.bigtopHttp("/healthz"))).json()
-        return health.rooms > 0 ? true : undefined
+      ...(outbox ? ['--outbox', outbox] : []), ...(tunnel ? ['--tunnel'] : []), ...via, ...(claudeArgs.length ? ['--', ...claudeArgs] : [])]
+    await this.host()
+  }
+
+  // Hosts the session again with the same arguments, after a stop.
+  async host(): Promise<void> {
+    await this.cli(...this.#hostArgs)
+    if (this.#bigtop) {
+      await until('the room to have its host', 15_000, async () => {
+        const status = await this.ctl('status').catch(() => '')
+        return /bigtop {3}connected/.test(status) ? true : undefined
       })
     }
+  }
+
+  get roomsFile(): string {
+    return join(this.#root, 'rooms.json')
+  }
+
+  get bigtopPort(): number {
+    return this.#bigtopPort
   }
 
   get #log(): string {
@@ -148,6 +174,17 @@ export class Session {
 
   ctl(...args: string[]): Promise<string> {
     return this.cli('ctl', ...args, '--session', this.name)
+  }
+
+  // The CLI's exit code and stderr, for a command expected to fail or to be
+  // stopped by the timeout.
+  async cliFails(args: string[], timeout = 30_000): Promise<{ code: number; stderr: string }> {
+    try {
+      const { stderr } = await run(SERVER, args, { env: this.#env, timeout })
+      return { code: 0, stderr }
+    } catch (err: any) {
+      return { code: err.code ?? -1, stderr: String(err.stderr ?? '') }
+    }
   }
 
   bigtopHttp(path: string): string {
@@ -230,9 +267,11 @@ export class Session {
     })
   }
 
-  // An agent joined over MCP, driven over its stdio.
-  zavatta(name = 'zavatta'): Agent {
-    const child = spawn(SERVER, ['zavatta', '--session', this.name, '--name', name], { env: this.#env, stdio: ['pipe', 'pipe', 'ignore'] })
+  // An agent joined over MCP, driven over its stdio. With a url, it dials that
+  // link instead of the session's own.
+  zavatta(name = 'zavatta', url?: string): Agent {
+    const where = url ? ['--url', url] : ['--session', this.name]
+    const child = spawn(SERVER, ['zavatta', ...where, '--name', name], { env: this.#env, stdio: ['pipe', 'pipe', 'pipe'] })
     const agent = new Agent(child)
     this.#agents.push(agent)
     return agent
@@ -271,6 +310,11 @@ export class Bozo {
     })
   }
 
+  // A socket that has not hoinked: what a bigtop says before anyone answers.
+  static async watch(url: string): Promise<Bozo> {
+    return new Bozo(await Bozo.open(url))
+  }
+
   static async connect(url: string, name: string, whiteface?: string): Promise<Bozo> {
     const bozo = new Bozo(await Bozo.open(url))
     bozo.send({ type: 'hoink', name, ...(whiteface ? { whiteface } : {}) })
@@ -300,8 +344,29 @@ export class Bozo {
   }
 }
 
+// The status line a websocket upgrade is answered with.
+export function upgradeStatus(url: string): Promise<string> {
+  const target = new URL(url)
+  return new Promise((resolve, reject) => {
+    const socket = connectTcp(Number(target.port), target.hostname, () => {
+      socket.write(`GET ${target.pathname}${target.search} HTTP/1.1\r\nHost: ${target.host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`)
+    })
+    let got = ''
+    socket.on('data', (chunk) => {
+      got += chunk.toString('latin1')
+      const end = got.indexOf('\r\n')
+      if (end !== -1) {
+        socket.destroy()
+        resolve(got.slice(0, end))
+      }
+    })
+    socket.on('error', reject)
+  })
+}
+
 export class Agent {
   readonly notifications: any[] = []
+  stderr = ''
   #child: ChildProcess
   #next = 1
   #waiting = new Map<number, (msg: any) => void>()
@@ -309,6 +374,10 @@ export class Agent {
 
   constructor(child: ChildProcess) {
     this.#child = child
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk: string) => {
+      this.stderr += chunk
+    })
     child.stdout!.setEncoding('utf8')
     child.stdout!.on('data', (chunk: string) => {
       this.#buffer += chunk

@@ -205,3 +205,13 @@ test "bigtop URLs parse, and the bozo link mirrors the TS one" {
     defer std.testing.allocator.free(link);
     try std.testing.expectEqualStrings("https://big.example.org/r/my%20room?t=t%2Fk", link);
 }
+
+test "the uplink path carries the room key only when there is one" {
+    const gpa = std.testing.allocator;
+    const plain = try uplinkPath(gpa, "/c2c", "standup", "tok/en", null);
+    defer gpa.free(plain);
+    try std.testing.expectEqualStrings("/c2c/uplink?room=standup&t=tok%2Fen", plain);
+    const keyed = try uplinkPath(gpa, "", "standup", "token", "k&y");
+    defer gpa.free(keyed);
+    try std.testing.expectEqualStrings("/uplink?room=standup&t=token&k=k%26y", keyed);
+}

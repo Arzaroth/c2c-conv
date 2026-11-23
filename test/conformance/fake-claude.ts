@@ -20,11 +20,20 @@ let ctlRead = 0
 // Claude Code's own bookkeeping, which the transcript tail reads: a descriptor
 // per live pid naming the session, and the session's JSONL.
 const resumed = process.argv.indexOf('--resume')
-const SESSION_ID = resumed !== -1 ? process.argv[resumed + 1] : `fake-${process.pid}-${Date.now()}`
-const TRANSCRIPT = join(homedir(), '.claude', 'projects', process.cwd().replace(/[^A-Za-z0-9-]/g, '-'), `${SESSION_ID}.jsonl`)
-mkdirSync(join(homedir(), '.claude', 'sessions'), { recursive: true })
-mkdirSync(join(TRANSCRIPT, '..'), { recursive: true })
-writeFileSync(join(homedir(), '.claude', 'sessions', `${process.pid}.json`), JSON.stringify({ sessionId: SESSION_ID, cwd: process.cwd() }))
+let SESSION_ID = resumed !== -1 ? process.argv[resumed + 1] : `fake-${process.pid}-${Date.now()}`
+let TRANSCRIPT = ''
+// Enters to ignore, as when one lands while claude is not reading input.
+let deaf = 0
+
+// /clear: same pid, same descriptor, a new session id written into it.
+function newSession(id: string): void {
+  SESSION_ID = id
+  TRANSCRIPT = join(homedir(), '.claude', 'projects', process.cwd().replace(/[^A-Za-z0-9-]/g, '-'), `${SESSION_ID}.jsonl`)
+  mkdirSync(join(homedir(), '.claude', 'sessions'), { recursive: true })
+  mkdirSync(join(TRANSCRIPT, '..'), { recursive: true })
+  writeFileSync(join(homedir(), '.claude', 'sessions', `${process.pid}.json`), JSON.stringify({ sessionId: SESSION_ID, cwd: process.cwd() }))
+}
+newSession(SESSION_ID)
 
 function transcribe(record: Record<string, unknown>): void {
   appendFileSync(TRANSCRIPT, JSON.stringify({ ...record, timestamp: new Date().toISOString() }) + '\n')
@@ -87,7 +96,8 @@ function input(chunk: string): void {
       if (state === 'dialog') {
         record({ dialog: 'enter' })
         state = 'prompt'
-      } else submit()
+      } else if (deaf > 0) deaf--
+      else submit()
     } else if (ch === '\x15') draft = ''
     else if (ch === '\x7f') draft = draft.slice(0, -1)
     else if (ch >= ' ') draft += ch
@@ -103,6 +113,10 @@ function control(line: string): void {
   else if (cmd === 'suggest') suggestion = arg
   else if (cmd === 'dialog' || cmd === 'prompt' || cmd === 'busy') state = cmd
   else if (cmd === 'exit') process.exit(0)
+  else if (cmd === 'deaf') deaf = Number(arg)
+  else if (cmd === 'newsession') newSession(`fake-${process.pid}-${Date.now()}-new`)
+  else if (cmd === 'alt') process.stdout.write('\x1b[?1049h')
+  else if (cmd === 'noalt') process.stdout.write('\x1b[?1049l')
   else if (cmd === 'spam') {
     for (let i = 1; i <= Number(arg); i++) process.stdout.write(`spam line ${i}\r\n`)
   }

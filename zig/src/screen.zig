@@ -251,6 +251,32 @@ test "scrollback reaches what scrolled off, and no further than asked" {
     try testing.expect(std.mem.indexOf(u8, some, "line 1\n") == null);
 }
 
+test "history counts what scrolled off, and the alternate screen keeps none" {
+    var t: vt.Terminal = try .init(testing.io, testing.allocator, .{ .cols = 40, .rows = 5 });
+    defer t.deinit(testing.allocator);
+    var stream = t.vtStream();
+    defer stream.deinit();
+    try testing.expectEqual(History{ .size = 0, .alternate = false }, history(&t));
+    for (1..21) |_| stream.nextSlice("line\r\n");
+    try testing.expect(history(&t).size > 0);
+    stream.nextSlice("\x1b[?1049h");
+    for (1..21) |_| stream.nextSlice("full\r\n");
+    try testing.expectEqual(History{ .size = 0, .alternate = true }, history(&t));
+}
+
+test "the box holding our message is told from an empty one and from somebody else's" {
+    try testing.expect(boxHolds("deploy the thing", "deploy the thing"));
+    try testing.expect(boxHolds("deploy the  thi ng and more", "deploy the thing"));
+    try testing.expect(!boxHolds("", "deploy"));
+    try testing.expect(!boxHolds(null, "deploy"));
+    try testing.expect(!boxHolds("something else", "deploy"));
+    try testing.expect(!boxHolds("please deploy", "deploy"));
+    try testing.expect(!boxHolds("deploy", "   "));
+    const long = "a message far longer than the forty characters that are compared, which claude reflows";
+    try testing.expect(boxHolds("a message far longer than the forty characters that are", long));
+    try testing.expect(!boxHolds("a message far longer", long));
+}
+
 const testing = std.testing;
 const RULE = rule: {
     var s: [200 * RULE_CHAR.len]u8 = undefined;

@@ -5,7 +5,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { Bozo, Session, sleep, unavailable, type StartOptions } from './conformance/harness.js'
+import { chmod, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+
+import { Bozo, Session, sleep, unavailable, until, upgradeStatus, type StartOptions } from './conformance/harness.js'
 
 const skip = unavailable()
 
@@ -245,6 +248,29 @@ scenario('scrollback reaches past the visible pane', {}, async (s) => {
   assert.match(back.data, /spam line 1\b/)
   assert.ok(back.lines > back.rows, 'more lines than the pane holds')
   assert.ok(back.cols > 0 && back.rows > 0)
+  assert.ok(back.history > 0, 'it says how much is above the fold')
+  assert.equal(back.alternate, false)
+})
+
+// claude draws full screen, where nothing is kept above the pane: a receiver
+// has to be told, not handed the screen as if it were the history.
+scenario('scrollback says when a full-screen pane kept no history', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  await s.fake('alt')
+  await s.fake('spam 100')
+  const since = alice.mark()
+  alice.send({ type: 'scrollback', lines: 500 })
+  const back = await alice.waitFor((m) => m.type === 'scrollback', { since })
+  assert.equal(back.alternate, true)
+  assert.equal(back.history, 0)
+
+  const agent = s.zavatta()
+  await agent.initialize()
+  assert.match(await agent.tool('c2c_scrollback', { lines: 100 }), /^\(a full-screen pane keeps no history/)
+  await s.fake('noalt')
+  await s.fake('spam 100')
+  assert.doesNotMatch(await agent.tool('c2c_scrollback', { lines: 100 }), /full-screen/)
 })
 
 scenario('rotate puts everyone out and only the new link works', {}, async (s) => {
@@ -513,4 +539,122 @@ scenario('a message is never released into a full outbox', {}, async (s) => {
   await assert.rejects(s.ctl('approve', '1'), /outbox is full/)
   assert.match(await s.ctl('status'), /pending:\n  #1  alice: held one/, 'it stays held')
   assert.match(await s.ctl('approve-all'), /"pending": 1/)
+})
+
+// The Enter that follows the text can land while claude is not reading input.
+// Reporting that message sent is the one failure the outbox exists to prevent,
+// and retrying it would read our own text as a draft and wait forever.
+scenario('an Enter that did not send is pressed once more, then the message fails loudly', { yolo: true }, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  await s.fake('deaf 1')
+  alice.send({ type: 'submit', text: 'stuck once' })
+  await s.waitSubmitted('stuck once', 20_000)
+
+  await alice.ready()
+  await s.fake('deaf 2')
+  const since = alice.mark()
+  alice.send({ type: 'submit', text: 'stuck twice' })
+  const held = await alice.waitFor((m) => m.type === 'policy:held', { since, ms: 25_000 })
+  assert.equal(held.state, 'unsubmitted')
+  assert.equal(held.text, 'stuck twice')
+  await alice.waitFor((m) => m.type === 'outbox' && m.entries.length === 0, { since })
+  assert.ok(!(await s.submitted()).includes('stuck twice'))
+  const log = await s.cli('log', '--session', s.name, '--kind', 'failed')
+  assert.match(log, /never went in.*: stuck twice/)
+})
+
+// /clear keeps the pid and the descriptor and writes a new session id into it.
+scenario('a cleared session takes the history with it, and a restart resumes the new one', { yolo: true }, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  alice.send({ type: 'submit', text: 'before clear' })
+  await alice.waitFor((m) => m.type === 'transcript' && m.entry.text === 'before clear')
+  const since = alice.mark()
+  await s.fake('newsession')
+  await alice.waitFor((m) => m.type === 'transcript:history' && m.entries.length === 0, { since })
+  await alice.waitFor((m) => m.type === 'notice' && /cleared/.test(m.text), { since })
+  await alice.ready()
+  alice.send({ type: 'submit', text: 'after clear' })
+  await alice.waitFor((m) => m.type === 'transcript' && m.entry.text === 'after clear', { since })
+
+  await s.cli('restart', '--session', s.name)
+  const starts = await until('claude to be resumed', 15_000, async () => {
+    const all = await s.starts()
+    return all.length > 1 ? all : undefined
+  })
+  assert.match(starts[1], /--resume \S+-new\b/)
+})
+
+scenario('a reserved room takes only the host with its key, and no other room', { reserved: true }, async (s) => {
+  assert.match(await upgradeStatus(s.uplinkUrl(s.token)), /401 bad room key/)
+  assert.match(await upgradeStatus(`${s.uplinkUrl(s.token)}&k=not-the-room-key`), /401 bad room key/)
+  assert.match(await upgradeStatus(`${s.uplinkUrl(s.token)}&k=${s.roomKey}`), /409 room already has a host/)
+  assert.match(await upgradeStatus(`${s.uplinkUrl(s.token, 'otherroom')}&k=${s.roomKey}`), /404 no such room/)
+  assert.match(await upgradeStatus(s.bigtopUrl(s.token, 'otherroom')), /404 no such room/)
+  assert.match(await upgradeStatus(s.bigtopUrl('wrong-token-here')), /401 bad token/)
+})
+
+// The bigtop drops a waiting bozo when the host arrives, so that it hoinks to
+// the host that is now there: for a waiting client that drop is the way in.
+scenario('a bozo waits in a reserved room and is let in when the host comes back', { reserved: true, yolo: true }, async (s) => {
+  await s.cli('stop', '--session', s.name)
+  const waiter = await Bozo.watch(s.bigtopUrl())
+  waiter.send({ type: 'hoink', name: 'early' })
+  const notice = await waiter.waitFor((m) => m.type === 'notice')
+  assert.equal(notice.waiting, true)
+
+  const agent = s.zavatta('zara', `http://127.0.0.1:${s.bigtopPort}/r/${s.room}?t=${s.token}`)
+  await agent.initialize()
+  await assert.rejects(agent.tool('c2c_send', { text: 'too early' }), /not in the room yet/)
+  assert.match(agent.stderr, /waiting for the host/)
+
+  await s.host()
+  await waiter.waitFor((m) => m.type === 'notice' && /the host is here/.test(m.text))
+  await waiter.closed
+  const alice = await Bozo.connect(s.bigtopUrl(), 'alice')
+  await alice.ready()
+  alice.close()
+
+  await until('the agent to be let in', 15_000, async () => (/connected: true/.test(await agent.tool('c2c_status')) ? true : undefined))
+  await agent.tool('c2c_send', { text: 'from the waiting agent' })
+  await s.waitSubmitted('from the waiting agent')
+})
+
+scenario('a rooms file is checked before the bigtop listens, and never quoted', {}, async (s) => {
+  const file = join(s.home, 'rooms.json')
+  const bigtop = (timeout?: number) => s.cliFails(['bigtop', '--port', '0', '--bind', '127.0.0.1', '--rooms', file], timeout)
+
+  await writeFile(file, '{"standup": "secret-room-key', { mode: 0o600 })
+  let out = await bigtop()
+  assert.notEqual(out.code, 0)
+  assert.match(out.stderr, /not valid JSON/)
+  assert.doesNotMatch(out.stderr, /secret-room-key/)
+
+  for (const [rooms, why] of [
+    [{ standup: 'longenoughkey', 'bad room': 'longenoughkey' }, /bad room name/],
+    [{ standup: 'short' }, /the key for standup must be 8 to 256 characters/],
+    [{}, /no rooms/],
+    [['standup'], /expected an object/],
+  ] as const) {
+    await writeFile(file, JSON.stringify(rooms), { mode: 0o600 })
+    out = await bigtop()
+    assert.notEqual(out.code, 0)
+    assert.match(out.stderr, why)
+  }
+
+  await writeFile(file, JSON.stringify({ standup: 'standup-room-key', retro: 'retro-room-key' }))
+  await chmod(file, 0o644)
+  out = await bigtop(1500)
+  assert.match(out.stderr, /readable by others/)
+  assert.match(out.stderr, /serving only (standup, retro|retro, standup)/)
+})
+
+scenario('the host refuses a token or a room key of the wrong length', {}, async (s) => {
+  const short = await s.cliFails(['host', '--session', `${s.name}k`, '--room-key', 'short'])
+  assert.equal(short.code, 1)
+  assert.match(short.stderr, /room key must be 8 to 256 characters/)
+  const long = await s.cliFails(['host', '--session', `${s.name}t`, '--token', 'x'.repeat(257)])
+  assert.equal(long.code, 1)
+  assert.match(long.stderr, /--token must be 8 to 256 characters/)
 })
