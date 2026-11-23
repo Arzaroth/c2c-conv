@@ -189,6 +189,9 @@ pub const Zavatta = struct {
     client: WsClient,
     path: []u8,
     joined: bool = false,
+    // In a reserved bigtop room whose host has not dialled in: off the join
+    // clock, and the bigtop's drop when the host arrives is the way in.
+    waiting: bool = false,
     ended: bool = false,
     retry_ms: i64 = RETRY_MIN_MS,
     next_try: i64 = 0,
@@ -238,11 +241,11 @@ pub const Zavatta = struct {
         self.connect();
         const deadline = clock.monoMs() + 10_000;
         while (!self.joined) {
-            if (clock.monoMs() > deadline or self.ended) {
+            if ((!self.waiting and clock.monoMs() > deadline) or self.ended) {
                 std.debug.print("[c2c] could not join the session\n", .{});
                 std.process.exit(1);
             }
-            try self.tick(false);
+            try self.tick(self.waiting);
         }
         std.debug.print("[c2c] hoinked in as {s}, mode is {s}\n", .{ self.name.get(), self.mode.get() });
         while (!self.ended) try self.tick(true);
@@ -258,7 +261,7 @@ pub const Zavatta = struct {
         if (fds[1].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) self.readSocket();
         if (fds[1].revents & c.POLLOUT != 0) self.flushSocket();
         if (fds[0].revents & (c.POLLIN | c.POLLHUP) != 0) try self.readStdin();
-        if (self.client.state == .idle and self.joined and !self.ended and clock.monoMs() >= self.next_try) self.connect();
+        if (self.client.state == .idle and (self.joined or self.waiting) and !self.ended and clock.monoMs() >= self.next_try) self.connect();
         self.expireParked();
         self.flushPush(false);
     }
@@ -266,10 +269,15 @@ pub const Zavatta = struct {
     // The socket.
 
     fn connect(self: *Zavatta) void {
+        self.waiting = false;
         self.client.connect(self.gpa, self.io, self.path) catch return self.closed();
     }
 
     fn retry(self: *Zavatta) void {
+        if (self.waiting) {
+            self.next_try = clock.monoMs() + RETRY_MIN_MS;
+            return;
+        }
         self.next_try = clock.monoMs() + self.retry_ms;
         self.retry_ms = @min(self.retry_ms * 2, RETRY_MAX_MS);
         if (!self.joined) self.ended = true;
@@ -334,11 +342,17 @@ pub const Zavatta = struct {
             self.clearLane();
             if (obj.get("f2f")) |v| if (v == .array) for (v.array.items) |m| self.addLine(m);
             self.connected = true;
+            self.waiting = false;
             if (self.joined) std.debug.print("[c2c] back in the session\n", .{});
             self.joined = true;
             self.retry_ms = RETRY_MIN_MS;
         } else if (eql(u8, kind, "bye")) {
             self.ended = true;
+        } else if (eql(u8, kind, "notice")) {
+            if (obj.get("waiting")) |w| if (w == .bool and w.bool) {
+                self.waiting = true;
+                std.debug.print("[c2c] {s}\n", .{str(obj, "text") orelse "waiting for the host"});
+            };
         } else if (eql(u8, kind, "outbox")) {
             self.outbox_len = arrayLen(obj, "entries");
             self.outbox_mode.set(str(obj, "mode") orelse "drain");
@@ -598,7 +612,11 @@ pub const Zavatta = struct {
     }
 
     fn requireOpen(self: *Zavatta, id: []const u8) bool {
-        if (self.client.state == .open) return true;
+        if (self.waiting) {
+            self.fail(id, "the host is not in the room yet - waiting for them to dial in");
+            return false;
+        }
+        if (self.client.state == .open and self.connected) return true;
         self.fail(id, if (self.joined and !self.ended) "not connected to the session right now - reconnecting, try again in a moment" else "not connected to the session");
         return false;
     }
