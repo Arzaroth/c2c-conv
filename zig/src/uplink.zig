@@ -134,30 +134,38 @@ fn relay(pump: *Pump) !void {
         .realtime_now = now,
     });
 
-    // Upward on its own thread; downward here. The two halves of the TLS
-    // client keep separate state, the same split std's HTTP client relies on.
-    const up = try std.Thread.spawn(.{}, upward, .{ pump.fd, &client, stream.socket.handle });
-    defer up.join();
-    // Whatever has been decrypted so far, not a full buffer: a websocket
-    // frame is often a few bytes and must not wait for the next one.
+    // One thread for both directions, so the reading half of the TLS client
+    // never runs beside the writing half: a KeyUpdate the bigtop asks for
+    // rekeys the writing half from inside a read.
+    var buf: [16 * 1024]u8 = undefined;
+    const socket = stream.socket.handle;
     while (true) {
-        const ready = client.reader.peekGreedy(1) catch break;
-        sys.writeAll(pump.fd, ready) catch break;
-        client.reader.toss(ready.len);
+        const ready = client.reader.buffered();
+        if (ready.len > 0) {
+            sys.writeAll(pump.fd, ready) catch break;
+            client.reader.toss(ready.len);
+        }
+        var fds = [_]c.struct_pollfd{
+            .{ .fd = pump.fd, .events = c.POLLIN, .revents = 0 },
+            .{ .fd = socket, .events = c.POLLIN, .revents = 0 },
+        };
+        const pending = wholeRecord(sr.interface.buffered());
+        if (c.poll(&fds, 2, if (pending) 0 else -1) < 0) break;
+        if (pending or fds[1].revents != 0) client.reader.fillMore() catch break;
+        if (fds[0].revents != 0) {
+            const n = c.read(pump.fd, &buf, buf.len);
+            if (n <= 0) break;
+            client.writer.writeAll(buf[0..@intCast(n)]) catch break;
+            client.writer.flush() catch break;
+            client.output.flush() catch break;
+        }
     }
     _ = c.shutdown(pump.fd, c.SHUT_RDWR);
 }
 
-fn upward(fd: c_int, client: *std.crypto.tls.Client, socket: c_int) void {
-    var buf: [16 * 1024]u8 = undefined;
-    while (true) {
-        const n = c.read(fd, &buf, buf.len);
-        if (n <= 0) break;
-        client.writer.writeAll(buf[0..@intCast(n)]) catch break;
-        client.writer.flush() catch break;
-        client.output.flush() catch break;
-    }
-    _ = c.shutdown(socket, c.SHUT_RDWR);
+fn wholeRecord(ciphertext: []const u8) bool {
+    if (ciphertext.len < 5) return false;
+    return ciphertext.len >= 5 + std.mem.readInt(u16, ciphertext[3..5], .big);
 }
 
 fn relayPlain(fd: c_int, socket: c_int) !void {
