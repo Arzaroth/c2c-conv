@@ -608,6 +608,9 @@ scenario('a bozo waits in a reserved room and is let in when the host comes back
   await agent.initialize()
   await assert.rejects(agent.tool('c2c_send', { text: 'too early' }), /not in the room yet/)
   assert.match(agent.stderr, /waiting for the host/)
+  // Longer than the join timeout: waiting is off the clock, and the
+  // reconnect the host's arrival causes gets a clock of its own.
+  await sleep(11_000)
 
   await s.host()
   await waiter.waitFor((m) => m.type === 'notice' && /the host is here/.test(m.text))
@@ -632,7 +635,7 @@ scenario('a rooms file is checked before the bigtop listens, and never quoted', 
   assert.doesNotMatch(out.stderr, /secret-room-key/)
 
   for (const [rooms, why] of [
-    [{ standup: 'longenoughkey', 'bad room': 'longenoughkey' }, /bad room name/],
+    [{ standup: 'longenoughkey', 'swapped/key!': 'retro' }, /a room name that is not/],
     [{ standup: 'short' }, /the key for standup must be 8 to 256 characters/],
     [{}, /no rooms/],
     [['standup'], /expected an object/],
@@ -641,6 +644,7 @@ scenario('a rooms file is checked before the bigtop listens, and never quoted', 
     out = await bigtop()
     assert.notEqual(out.code, 0)
     assert.match(out.stderr, why)
+    assert.doesNotMatch(out.stderr, /swapped\/key!/)
   }
 
   await writeFile(file, JSON.stringify({ standup: 'standup-room-key', retro: 'retro-room-key' }))
