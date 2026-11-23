@@ -22,9 +22,9 @@ Every write is nonblocking into a per-connection backlog that the loop flushes
 on `POLLOUT`; a bozo that stops reading is dropped once its backlog passes
 16MB, rather than holding pane bytes for it forever.
 
-A closing connection parses nothing more and is closed as soon as its close
-frame is flushed; one whose peer stops reading goes with the backlog cap or the
-bigtop's heartbeat. The TS server ended only its write side, and a peer that
+A closing connection parses nothing more, is sent nothing after its close
+frame, and is closed as soon as that frame is flushed, or 2s later
+(`CLOSE_GRACE_MS`) if its peer has stopped reading. The TS server ended only its write side, and a peer that
 never closed its own held the socket indefinitely, still parsed, outside every
 map and cap (fixed there in 0.3.6).
 
@@ -103,6 +103,7 @@ everything else as the JSON reply.
 | frame | 1MB | `MAX_MESSAGE`, `zig/src/ws.zig` |
 | request headers (ringmaster, bigtop, uplink reply) | 8KB | `MAX_REQUEST`, `zig/src/server.zig`, `zig/src/bigtop.zig` |
 | send backlog per connection (and the uplink, and zavatta's socket) | 16MB, then dropped | `MAX_BACKLOG`, `zig/src/server.zig`, `zig/src/bigtop.zig`, `zig/src/wsclient.zig` |
+| reserved rooms in a bigtop rooms file | 64 rooms, 1MB file, else the bigtop refuses to start | `MAX_ROOMS`, `loadRooms`, `zig/src/bigtop.zig` |
 | control line | 64KB | `MAX_CONTROL`, `zig/src/server.zig` |
 | submitted text | 8000 UTF-16 units | `MAX_TEXT`, `zig/src/policy.zig` |
 | pending queue | 50 | `MAX_PENDING`, `zig/src/policy.zig` |

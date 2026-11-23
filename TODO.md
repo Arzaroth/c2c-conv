@@ -25,6 +25,10 @@ open-work list of its own, so there is one of it rather than two.
       as long as it flaps. Jitter, and only reset once the server answered.
 - [ ] A browser waiting in a reserved room after its host left still shows the
       last session's roster and outbox until the host is back.
+- [ ] std's TLS client rekeys its writing half when the bigtop asks for a
+      KeyUpdate but never sends its own back, so the bigtop can no longer
+      read the uplink (`zig/src/uplink.zig`). Rare: only on a server that
+      requests one. Fix upstream or answer it in the pump.
 - [ ] Reloading the bigtop's rooms file on SIGHUP, so adding a room or changing
       a key does not drop every other room.
 

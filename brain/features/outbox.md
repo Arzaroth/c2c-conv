@@ -33,8 +33,10 @@ For the head of the queue, the ringmaster's loop:
    another 5s. Still there, or something else in the box, and it fails as
    `unsubmitted` (`unsettled`). Retrying instead would read our own text as a
    draft and hold behind it forever, and reporting it sent is the failure the
-   outbox exists to prevent. A box that cannot be found, and through mode,
-   settle as before.
+   outbox exists to prevent. The second Enter only goes in at a prompt: a
+   dialog can sit under a box still showing our text, and an Enter there
+   confirms its highlighted option. A box that cannot be found fails too, as
+   in 0.3.6; through mode settles as before.
 
 A hold is retried every 400ms (`RETRY_MS`); the head stays `waiting` with its
 reason and is broadcast only when that reason changes. The reason shows on the

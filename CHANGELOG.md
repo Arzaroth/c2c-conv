@@ -29,7 +29,9 @@ and no prefix keys any more, and `c2c` is now a binary built by
   saying when a full-screen pane kept nothing all work the same on the Zig
   server. One difference: an agent waiting in a reserved room now answers its
   MCP client meanwhile, its session tools saying the host is not there yet,
-  rather than holding the client until the host comes.
+  rather than holding the client until the host comes. And with no host
+  terminal any more, the `/clear` notice goes to every bozo rather than the
+  host's tmux status line.
 - **`c2c restart` resurrects.** claude ends with the old server and comes back
   as `claude --resume <session>`, its conversation intact, with the links,
   tunnel, lane and both queues kept as before. A running tool call and an open
