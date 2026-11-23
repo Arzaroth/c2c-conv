@@ -11,6 +11,9 @@ const uplink = @import("uplink.zig");
 const WsClient = @import("wsclient.zig").WsClient;
 const version = @import("version.zig");
 
+// Serialised as {}: an empty anonymous literal is a tuple, which std.json writes as [].
+const Empty = struct {};
+
 pub const WAIT_MS = 60_000;
 pub const MAX_WAIT_MS = 300_000;
 const ANSWER_MS = 8_000;
@@ -562,14 +565,14 @@ pub const Zavatta = struct {
             const result = if (self.opts.push)
                 std.json.Stringify.valueAlloc(self.gpa, .{
                     .protocolVersion = answer,
-                    .capabilities = .{ .tools = .{}, .experimental = .{ .@"claude/channel" = .{} } },
+                    .capabilities = .{ .tools = Empty{}, .experimental = .{ .@"claude/channel" = Empty{} } },
                     .serverInfo = .{ .name = "zavatta", .version = version.string },
                     .instructions = INSTRUCTIONS,
                 }, .{}) catch return
             else
                 std.json.Stringify.valueAlloc(self.gpa, .{
                     .protocolVersion = answer,
-                    .capabilities = .{ .tools = .{} },
+                    .capabilities = .{ .tools = Empty{} },
                     .serverInfo = .{ .name = "zavatta", .version = version.string },
                 }, .{}) catch return;
             defer self.gpa.free(result);
