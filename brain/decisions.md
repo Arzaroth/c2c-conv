@@ -314,8 +314,11 @@ here. Supersedes 0007.
 - **The uplink's connection lives in a thread.** Name resolution, TCP and TLS
   are blocking in std, and the loop must never wait on a remote host, so a pump
   thread relays plain bytes over a socketpair and the loop speaks websocket over
-  its end (`zig/src/uplink.zig`). zavatta dials the same way, so a tunnel or
-  bigtop link works over `wss`.
+  its end (`zig/src/uplink.zig`). One thread per connection drives both
+  directions: std's TLS client rekeys its writing half from inside a read when
+  asked for a KeyUpdate, so its halves cannot run on two threads. zavatta dials
+  through the same pump and the same `WsClient`, so a tunnel or bigtop link
+  works over `wss`.
 
 ## Agents
 

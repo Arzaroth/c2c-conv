@@ -92,11 +92,18 @@ between the bigtop and its end; the loop speaks websocket over the other end as
 if it were a plain socket. Either side closing ends the relay.
 
 - **TLS** for `wss://` is std's client with the system CA bundle, verification
-  on. Two halves on two threads (the same split std's HTTP client relies on):
-  upward writes and flushes both the TLS writer and the stream writer under it,
-  or the bytes sit in a buffer; downward reads with `peekGreedy`, whatever has
-  been decrypted so far, because a websocket frame is often a few bytes and
-  must not wait for the next record.
+  on, driven both ways from the pump's one thread with `poll()`: the reading
+  half rekeys the writing half when the bigtop asks for a KeyUpdate, so the two
+  never run side by side. Upward flushes both the TLS writer and the stream
+  writer under it, or the bytes sit in a buffer. Downward does one record read
+  (`fillMore`) when the socket is readable or a whole record is already
+  buffered, and passes on whatever has been decrypted: a websocket frame is
+  often a few bytes and must not wait for the next record, and a handshake
+  record (a session ticket) must not block the upward side.
+- **The websocket over it** is `WsClient` (`zig/src/wsclient.zig`), shared with
+  zavatta: the upgrade request, the 101 check, masked frames, pongs, and a 16MiB
+  send backlog past which the connection is dropped. The server keeps only the
+  reconnect and the envelopes.
 - **Reconnect** with backoff from 500ms to 15s, reset once a handshake
   succeeds. When the uplink closes, every bigtop bozo goes with it; their
   browsers reconnect.
@@ -199,7 +206,7 @@ you control, behind TLS. Deployment:
 - `zig/src/server.zig` (`acceptConns`, `feedRequest`, `serve`, `sendFrame`,
   `broadcastJson`, `connectUplink`, `readUplink`, `downlink`, `uplinkClosed`,
   `startTunnel`, `pollTunnel`, `links`)
-- `zig/src/uplink.zig`, `zig/src/bigtop.zig`, `zig/src/tunnel.zig`, `zig/src/web.zig`, `zig/src/sys.zig` (`listenTcp`)
+- `zig/src/uplink.zig`, `zig/src/wsclient.zig`, `zig/src/bigtop.zig`, `zig/src/tunnel.zig`, `zig/src/web.zig`, `zig/src/sys.zig` (`listenTcp`)
 - `zig/src/cli.zig` (`launch`, `printLinks`, `bigtop`)
 - `types/protocol.d.ts` (`UplinkFrame`, `DownlinkFrame`)
 - `deploy/README.md`, `test/conformance.test.ts`

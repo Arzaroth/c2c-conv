@@ -100,5 +100,5 @@ there. So zavatta declares the `claude/channel` capability and sends
 ## Sources
 
 - `zig/src/zavatta.zig` (`Zavatta`, `TOOLS_SRC`, `INSTRUCTIONS`, `queuePush`, `flushPush`, `PUSH_EVERY_MS`, `MAX_PUSH`, `CHANNEL_PROTOCOL`, `historyPage`, `wakes`, `settleParked`, `expireParked`, `toWebsocket`, `addLine`, `addTurn`, `roster_arena`, `RETRY_MIN_MS`, `RETRY_MAX_MS`, `WAIT_MS`, `MAX_WAIT_MS`)
-- `zig/src/uplink.zig` (the dialing thread, TLS), `zig/src/cli.zig` (`zavatta`)
+- `zig/src/uplink.zig` (the dialing thread, TLS), `zig/src/wsclient.zig` (the websocket), `zig/src/cli.zig` (`zavatta`)
 - `test/conformance.test.ts` ("zavatta offers an agent no host tools", "an agent reads the screen and the lane, and cannot press in the gallery", "a channel push tells the agent about the lane without being asked")

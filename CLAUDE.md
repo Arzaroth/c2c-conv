@@ -79,8 +79,9 @@ bare marker.
   its workers forever.
 - The server is one `poll()` loop over libc, no threads, so "one writer" holds
   without a lock. The only threads are the uplink's pump (blocking TCP and TLS
-  relayed over a socketpair); never call a blocking std I/O function from the
-  loop.
+  relayed over a socketpair), one per connection and both directions on it:
+  std's TLS client rekeys its writing half from inside a read on a KeyUpdate.
+  Never call a blocking std I/O function from the loop.
 
 ## A restart resurrects the session
 
@@ -140,7 +141,10 @@ are build and test tools only. A new compiled-in library is a decision for
 zig is pinned to 0.17.1 in `mise.toml` and libghostty-vt needs it; its std is
 still moving, so OS calls go through libc via the translate-c module
 (`zig/src/c.h`) rather than `std.posix`. Unit tests use the testing allocator,
-so a leak fails them.
+so a leak fails them. zig caches what `build.zig` computes, so a file it reads
+to configure the build is declared (`dependOnFileContents`,
+`dependOnDirectoryContents`): before that, bumping `package.json` left the
+binary printing the old version.
 
 ## The brain (knowledge base)
 

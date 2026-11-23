@@ -25,11 +25,12 @@ bundles `web/` to `dist/web`), then `zig build -Doptimize=ReleaseSafe` in
 `c2c version` prints `c2c-conv` and `package.json`'s version, read at build
 time; there is no git revision in it any more.
 
-**Quirk: deleting `dist/` after a build.** The next bare `zig build` fails
-zig's cache check on the embedded files it remembers, rather than embedding
-nothing. `mise run build` regenerates `dist/web` and the build goes through.
-A checkout that never had `dist/` builds fine and embeds nothing; that binary
-answers every page with how to build the client.
+zig 0.17 caches what `build.zig` itself computes, so the files it reads to
+configure the build are declared to it: `package.json` (the version) and every
+directory of `dist/web` (the embed table). A version bump or a rebuilt client
+reaches the next bare `zig build`; without the declaration the binary kept the
+old version. Without `dist/web` (never built, or deleted) the build embeds
+nothing, and that binary answers every page with how to build the client.
 
 ## The gate
 

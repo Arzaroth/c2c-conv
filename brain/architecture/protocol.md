@@ -101,7 +101,7 @@ everything else as the JSON reply.
 |---|---|---|
 | frame | 1MB | `MAX_MESSAGE`, `zig/src/ws.zig` |
 | request headers (ringmaster, bigtop, uplink reply) | 8KB | `MAX_REQUEST`, `zig/src/server.zig`, `zig/src/bigtop.zig` |
-| send backlog per connection (and the uplink) | 16MB, then dropped | `MAX_BACKLOG`, `zig/src/server.zig`, `zig/src/bigtop.zig` |
+| send backlog per connection (and the uplink, and zavatta's socket) | 16MB, then dropped | `MAX_BACKLOG`, `zig/src/server.zig`, `zig/src/bigtop.zig`, `zig/src/wsclient.zig` |
 | control line | 64KB | `MAX_CONTROL`, `zig/src/server.zig` |
 | submitted text | 8000 UTF-16 units | `MAX_TEXT`, `zig/src/policy.zig` |
 | pending queue | 50 | `MAX_PENDING`, `zig/src/policy.zig` |

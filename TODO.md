@@ -16,21 +16,6 @@ listed twice, the cloudflared resolution comment and the bigtop README's
 How the code works is in [brain/BRAIN.md](brain/BRAIN.md). It keeps no
 open-work list of its own, so there is one of it rather than two.
 
-## Drift and small fixes
-
-- [ ] The uplink's TLS client is read on one thread and written on another
-      (`zig/src/uplink.zig`). The two halves keep separate state, the split
-      std's HTTP client relies on too, except when the bigtop sends a TLS
-      KeyUpdate: the reading half then answers on the writing half's stream.
-      Rare in practice; one lock around the writes closes it.
-- [ ] Deleting `dist/` after a build makes the next bare `zig build` fail a
-      stale cache check on the old asset name, until `mise run build`
-      regenerates `dist/web`. The embed step should depend on the directory,
-      not on the files it listed.
-- [ ] The server's own websocket client code (the uplink, in `server.zig`) and
-      zavatta's (`zavatta.zig`) are the same handshake and framing written
-      twice. One `WsClient`.
-
 ## History labelled by bozo
 
 **S.** The [ledger](brain/features/ledger.md) knows who sent each delivered
