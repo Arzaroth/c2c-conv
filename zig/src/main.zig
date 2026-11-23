@@ -63,7 +63,7 @@ const USAGE =
     \\                         what happened: the lane, who sent what, releases, keys, joins
     \\  c2c stop [-s NAME]
     \\  c2c version
-    \\  c2c bigtop [--port PORT] [--bind ADDR]
+    \\  c2c bigtop [--port PORT] [--bind ADDR] [--rooms FILE]
     \\  c2c zavatta [-s NAME] [--url URL] [--name WHO] [--no-push]
     \\                         join a session as an AI bozo (MCP), with channel push
     \\
@@ -81,6 +81,12 @@ const USAGE =
     \\  --bind ADDR      serve a LAN or tailnet address directly
     \\  --bigtop URL     dial out to a bigtop, works through NAT both ends
     \\  --tunnel         public URL via cloudflared, nothing to deploy or forward
+    \\
+    \\a bigtop:
+    \\  --rooms FILE     serve only the rooms in FILE ({"room": "room key"}); only a
+    \\                   host with the key claims one, it outlives its host, and bozos
+    \\                   wait in it for the host to dial in (host: --room-key or
+    \\                   C2C_ROOM_KEY)
     \\
     \\the host is the whiteface: there is no attach. state lives in ~/.c2c-conv/<session>
     \\

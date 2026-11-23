@@ -32,12 +32,56 @@ const Conn = struct {
     dead: bool = false,
 };
 
+// A reserved room comes from the rooms file: only a host holding its key may
+// claim it, it outlives its host, and bozos may wait in it. Its token is
+// whatever its host last brought, and null until a host has come.
 const Room = struct {
     name: []u8,
-    token: []u8,
+    token: ?[]u8,
+    key: ?[]u8 = null,
+    reserved: bool = false,
     host: ?*Conn = null,
     bozos: std.ArrayList(*Conn) = .empty,
 };
+
+pub const Reserved = struct { name: []const u8, key: []const u8 };
+
+// {"room": "room key", ...}. An error never quotes the file's text: it is keys.
+pub fn loadRooms(arena: std.mem.Allocator, path: [:0]const u8) ![]Reserved {
+    const fd = c.open(path.ptr, c.O_RDONLY | c.O_CLOEXEC);
+    if (fd < 0) failRooms("{s}: cannot read it", .{path});
+    defer _ = c.close(fd);
+    var st: c.struct_stat = undefined;
+    if (c.fstat(fd, &st) == 0 and st.st_mode & 0o077 != 0) std.debug.print("c2c bigtop: {s} is readable by others, and it holds every room's key\n", .{path});
+    var raw: std.ArrayList(u8) = .empty;
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = c.read(fd, &chunk, chunk.len);
+        if (n < 0) failRooms("{s}: cannot read it", .{path});
+        if (n == 0) break;
+        if (raw.items.len > 1 << 20) failRooms("{s}: too large for a rooms file", .{path});
+        try raw.appendSlice(arena, chunk[0..@intCast(n)]);
+    }
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw.items, .{}) catch failRooms("{s}: not valid JSON", .{path});
+    if (value != .object) failRooms("{s}: expected an object of room name to room key", .{path});
+    var rooms: std.ArrayList(Reserved) = .empty;
+    var it = value.object.iterator();
+    while (it.next()) |entry| {
+        const name = entry.key_ptr.*;
+        if (!validRoom(name)) failRooms("{s}: bad room name \"{s}\"", .{ path, if (name.len > MAX_ROOM_NAME) name[0..MAX_ROOM_NAME] else name });
+        const key = entry.value_ptr.*;
+        if (key != .string or !validToken(key.string)) failRooms("{s}: the key for {s} must be 8 to 256 characters", .{ path, name });
+        try rooms.append(arena, .{ .name = name, .key = key.string });
+    }
+    if (rooms.items.len == 0) failRooms("{s}: no rooms", .{path});
+    if (rooms.items.len > MAX_ROOMS) failRooms("{s}: more than {d} rooms", .{ path, MAX_ROOMS });
+    return rooms.items;
+}
+
+fn failRooms(comptime fmt: []const u8, args: anytype) noreturn {
+    std.debug.print("c2c bigtop: " ++ fmt ++ "\n", args);
+    std.process.exit(1);
+}
 
 var stop_requested = std.atomic.Value(bool).init(false);
 
@@ -62,17 +106,28 @@ pub const Bigtop = struct {
     listen_fd: c_int,
     conns: std.ArrayList(*Conn) = .empty,
     rooms: std.ArrayList(*Room) = .empty,
+    // Serving only the rooms file: no room is created by a host dialling in.
+    closed: bool = false,
     last_beat: i64 = 0,
     buf: [64 * 1024]u8 = undefined,
 
-    pub fn run(gpa: std.mem.Allocator, bind: []const u8, port: u16) !void {
+    pub fn run(gpa: std.mem.Allocator, bind: []const u8, port: u16, reserved: ?[]const Reserved) !void {
         _ = c.signal(c.SIGPIPE, c.SIG_IGN);
         _ = c.signal(c.SIGTERM, onSignal);
         _ = c.signal(c.SIGINT, onSignal);
-        var self: Bigtop = .{ .gpa = gpa, .listen_fd = try sys.listenTcp(bind, port) };
+        var self: Bigtop = .{ .gpa = gpa, .listen_fd = try sys.listenTcp(bind, port), .closed = reserved != null };
         defer self.deinit();
+        var serving: std.ArrayList(u8) = .empty;
+        defer serving.deinit(gpa);
+        for (reserved orelse &.{}, 0..) |r, i| {
+            const room = try gpa.create(Room);
+            room.* = .{ .name = try gpa.dupe(u8, r.name), .token = null, .key = try gpa.dupe(u8, r.key), .reserved = true };
+            try self.rooms.append(gpa, room);
+            try serving.appendSlice(gpa, if (i == 0) ", serving only " else ", ");
+            try serving.appendSlice(gpa, r.name);
+        }
         self.last_beat = clock.monoMs();
-        std.debug.print("c2c bigtop listening on {s}:{d}\n", .{ bind, port });
+        std.debug.print("c2c bigtop listening on {s}:{d}{s}\n", .{ bind, port, serving.items });
         while (!stop_requested.load(.acquire)) try self.tick();
     }
 
@@ -172,12 +227,13 @@ pub const Bigtop = struct {
 
         var room_buf: [MAX_ROOM_NAME * 3]u8 = undefined;
         var token_buf: [MAX_TOKEN * 3]u8 = undefined;
+        var room_key_buf: [MAX_TOKEN * 3]u8 = undefined;
         const room = queryParam(target, "room", &room_buf) orelse return self.reject(conn, "400 room and token required");
         const token = queryParam(target, "t", &token_buf) orelse return self.reject(conn, "400 room and token required");
         if (!validRoom(room)) return self.reject(conn, "400 bad room name");
         if (!validToken(token)) return self.reject(conn, "400 token too short");
         const k = key orelse return self.reject(conn, "400 Bad Request");
-        if (std.mem.eql(u8, path, "/uplink")) return self.acceptHost(conn, room, token, k);
+        if (std.mem.eql(u8, path, "/uplink")) return self.acceptHost(conn, room, token, queryParam(target, "k", &room_key_buf), k);
         if (std.mem.eql(u8, path, "/bozo")) return self.acceptBozo(conn, room, token, k);
         self.reject(conn, "404 unknown endpoint");
     }
@@ -226,39 +282,71 @@ pub const Bigtop = struct {
     }
 
     // The first host fixes the token, so a second cannot take the room over or
-    // probe for its secret.
-    fn acceptHost(self: *Bigtop, conn: *Conn, name: []const u8, token: []const u8, key: []const u8) void {
+    // probe for its secret. In a reserved room every bozo holds the token, so
+    // the room key is what proves who the host is.
+    fn acceptHost(self: *Bigtop, conn: *Conn, name: []const u8, token: []const u8, room_key: ?[]const u8, key: []const u8) void {
         const existing = self.findRoom(name);
         if (existing) |room| {
+            if (room.reserved) {
+                const given = room_key orelse return self.reject(conn, "401 bad room key");
+                if (!sys.timingSafeEql(given, room.key.?)) return self.reject(conn, "401 bad room key");
+            }
             if (room.host != null) return self.reject(conn, "409 room already has a host");
-            if (!sys.timingSafeEql(token, room.token)) return self.reject(conn, "401 bad token");
+            if (!room.reserved) if (room.token) |t| if (!sys.timingSafeEql(token, t)) return self.reject(conn, "401 bad token");
+        } else if (self.closed) {
+            return self.reject(conn, "404 no such room");
         } else if (self.rooms.items.len >= MAX_ROOMS) return self.reject(conn, "503 too many rooms");
 
+        const fresh = self.gpa.dupe(u8, token) catch return self.drop(conn);
         const room = existing orelse blk: {
-            const r = self.gpa.create(Room) catch return self.drop(conn);
-            r.* = .{
-                .name = self.gpa.dupe(u8, name) catch return self.drop(conn),
-                .token = self.gpa.dupe(u8, token) catch return self.drop(conn),
+            const r = self.gpa.create(Room) catch {
+                self.gpa.free(fresh);
+                return self.drop(conn);
             };
-            self.rooms.append(self.gpa, r) catch return self.drop(conn);
+            r.* = .{ .name = self.gpa.dupe(u8, name) catch {
+                self.gpa.free(fresh);
+                self.gpa.destroy(r);
+                return self.drop(conn);
+            }, .token = null };
+            self.rooms.append(self.gpa, r) catch {
+                self.gpa.free(fresh);
+                self.freeRoom(r);
+                return self.drop(conn);
+            };
             break :blk r;
         };
+        if (room.token) |old| self.gpa.free(old);
+        room.token = fresh;
         room.host = conn;
         conn.room = room;
         self.upgradeTo(conn, key, .host);
-        for (room.bozos.items) |bozo| self.toHost(room, &bozo.id, "join", null);
+        // A waiting bozo's hoink went nowhere, and only a hoink gets an answer
+        // from the server: dropping it makes the client reconnect and hoink to
+        // the host that is now here.
+        for (room.bozos.items) |bozo| {
+            self.frame(bozo, .text, "{\"type\":\"notice\",\"text\":\"the host is here, joining\"}");
+            bozo.room = null;
+            self.close(bozo);
+        }
+        room.bozos.clearRetainingCapacity();
     }
 
     fn acceptBozo(self: *Bigtop, conn: *Conn, name: []const u8, token: []const u8, key: []const u8) void {
-        const room = self.findRoom(name) orelse return self.reject(conn, "404 no host in this room");
-        if (room.host == null) return self.reject(conn, "404 no host in this room");
-        if (!sys.timingSafeEql(token, room.token)) return self.reject(conn, "401 bad token");
+        const room = self.findRoom(name) orelse return self.reject(conn, if (self.closed) "404 no such room" else "404 no host in this room");
+        const hosted = room.host != null;
+        const room_token = room.token orelse return self.reject(conn, "404 no host in this room");
+        if (!hosted and !room.reserved) return self.reject(conn, "404 no host in this room");
+        if (!sys.timingSafeEql(token, room_token)) return self.reject(conn, "401 bad token");
         if (room.bozos.items.len >= MAX_BOZOS) return self.reject(conn, "429 the clown car is full");
         conn.id = sys.randomHex(4);
         conn.room = room;
         room.bozos.append(self.gpa, conn) catch return self.drop(conn);
         self.upgradeTo(conn, key, .bozo);
-        self.toHost(room, &conn.id, "join", null);
+        if (hosted) {
+            self.toHost(room, &conn.id, "join", null);
+        } else {
+            self.frame(conn, .text, "{\"type\":\"notice\",\"text\":\"waiting for the host to dial in\",\"waiting\":true}");
+        }
     }
 
     fn toHost(self: *Bigtop, room: *Room, from: []const u8, event: []const u8, payload: ?[]const u8) void {
@@ -375,6 +463,7 @@ pub const Bigtop = struct {
                     self.close(bozo);
                 }
                 room.bozos.clearRetainingCapacity();
+                if (room.reserved) return;
                 for (self.rooms.items, 0..) |r, i| if (r == room) {
                     _ = self.rooms.swapRemove(i);
                     break;
@@ -394,7 +483,8 @@ pub const Bigtop = struct {
 
     fn freeRoom(self: *Bigtop, room: *Room) void {
         self.gpa.free(room.name);
-        self.gpa.free(room.token);
+        if (room.token) |t| self.gpa.free(t);
+        if (room.key) |k| self.gpa.free(k);
         room.bozos.deinit(self.gpa);
         self.gpa.destroy(room);
     }

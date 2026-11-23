@@ -693,6 +693,7 @@ pub fn bigtop(init: std.process.Init, args: []const [:0]const u8) !void {
     var port: u16 = 8080;
     var bind: []const u8 = init.environ_map.get("BIND") orelse "0.0.0.0";
     if (init.environ_map.get("PORT")) |p| port = std.fmt.parseInt(u16, p, 10) catch port;
+    var rooms_file: ?[]const u8 = init.environ_map.get("C2C_BIGTOP_ROOMS");
     var i: usize = 0;
     while (i + 1 < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--port") or std.mem.eql(u8, args[i], "-p")) {
@@ -701,9 +702,15 @@ pub fn bigtop(init: std.process.Init, args: []const [:0]const u8) !void {
         } else if (std.mem.eql(u8, args[i], "--bind")) {
             i += 1;
             bind = args[i];
+        } else if (std.mem.eql(u8, args[i], "--rooms")) {
+            i += 1;
+            rooms_file = args[i];
         }
     }
-    try @import("bigtop.zig").Bigtop.run(init.gpa, bind, port);
+    const big = @import("bigtop.zig");
+    const arena = init.arena.allocator();
+    const reserved = if (rooms_file) |f| if (f.len > 0) try big.loadRooms(arena, try arena.dupeSentinel(u8, f, 0)) else null else null;
+    try big.Bigtop.run(init.gpa, bind, port, reserved);
 }
 
 // Joins the running session as an agent, over MCP on stdio. stdout is the MCP
