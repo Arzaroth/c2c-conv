@@ -9,6 +9,8 @@ than adding to it.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-23
+
 The server is rewritten in Zig on ghostty's terminal core, and tmux is gone.
 This breaks an existing checkout (decision 0013): there is no `c2c attach`
 and no prefix keys any more, and `c2c` is now a binary built by
