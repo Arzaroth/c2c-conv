@@ -91,7 +91,9 @@ pub fn spawn(gpa: std.mem.Allocator, io: std.Io, target: Target) !c_int {
     sys.closeOnExec(pair[1]);
     const pump = try gpa.create(Pump);
     errdefer gpa.destroy(pump);
-    pump.* = .{ .gpa = gpa, .io = io, .tls = target.tls, .host = try gpa.dupe(u8, target.host), .port = target.port, .fd = pair[1] };
+    const host = try gpa.dupe(u8, target.host);
+    errdefer gpa.free(host);
+    pump.* = .{ .gpa = gpa, .io = io, .tls = target.tls, .host = host, .port = target.port, .fd = pair[1] };
     const thread = try std.Thread.spawn(.{}, run, .{pump});
     thread.detach();
     sys.setNonBlocking(pair[0]);
@@ -140,7 +142,9 @@ fn relay(pump: *Pump) !void {
 
     // One thread for both directions, so the reading half of the TLS client
     // never runs beside the writing half: a KeyUpdate the bigtop asks for
-    // rekeys the writing half from inside a read.
+    // rekeys the writing half from inside a read. (std never sends its own
+    // KeyUpdate back, so such a request still ends the connection; it is not
+    // a race any more.)
     var buf: [16 * 1024]u8 = undefined;
     const socket = stream.socket.handle;
     while (true) {
