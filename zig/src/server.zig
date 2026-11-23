@@ -67,6 +67,7 @@ const QUIET_MS = 300;
 const QUIET_MAX_MS = 3000;
 const KEY_QUIET_MAX_MS = 1000;
 const MAX_KEYS = 32;
+const CLOSE_GRACE_MS = 2000;
 
 pub const PaneState = enum { dead, @"copy-mode", dialog, busy, prompt, unknown };
 
@@ -85,6 +86,7 @@ const Conn = struct {
     since: i64 = 0,
     typing_at: i64 = 0,
     closing: bool = false,
+    closing_at: i64 = 0,
     dead: bool = false,
 };
 
@@ -1050,7 +1052,7 @@ pub const Server = struct {
     }
 
     fn sendFrame(self: *Server, conn: *Conn, opcode: ws.Opcode, payload: []const u8) void {
-        if (conn.dead or !conn.upgraded) return;
+        if (conn.dead or conn.closing or !conn.upgraded) return;
         if (conn.via == .bigtop) {
             switch (opcode) {
                 .text => self.uplinkEnvelope(&conn.id, payload),
@@ -1098,6 +1100,7 @@ pub const Server = struct {
         }
         self.sendFrame(conn, .close, "");
         conn.closing = true;
+        conn.closing_at = clock.monoMs();
         self.flush(conn);
     }
 
@@ -1123,6 +1126,10 @@ pub const Server = struct {
     }
 
     fn reap(self: *Server) void {
+        // A peer that stops reading would otherwise keep a closed connection's
+        // close frame, and the connection, forever: there is no heartbeat here.
+        const now = clock.monoMs();
+        for (self.conns.items) |conn| if (conn.closing and !conn.dead and now - conn.closing_at > CLOSE_GRACE_MS) self.drop(conn);
         var i: usize = 0;
         while (i < self.conns.items.len) {
             if (self.conns.items[i].dead) self.freeConn(self.conns.swapRemove(i)) else i += 1;
