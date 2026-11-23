@@ -68,7 +68,8 @@ pub fn loadRooms(arena: std.mem.Allocator, path: [:0]const u8) ![]Reserved {
     var it = value.object.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
-        if (!validRoom(name)) failRooms("{s}: bad room name \"{s}\"", .{ path, if (name.len > MAX_ROOM_NAME) name[0..MAX_ROOM_NAME] else name });
+        // Not quoted either: a file with names and keys swapped would print a key.
+        if (!validRoom(name)) failRooms("{s}: a room name that is not letters, digits, '.', '_' or '-' (64 at most)", .{path});
         const key = entry.value_ptr.*;
         if (key != .string or !validToken(key.string)) failRooms("{s}: the key for {s} must be 8 to 256 characters", .{ path, name });
         try rooms.append(arena, .{ .name = name, .key = key.string });
@@ -320,6 +321,8 @@ pub const Bigtop = struct {
         room.host = conn;
         conn.room = room;
         self.upgradeTo(conn, key, .host);
+        // A failed send drops the host, and with it an ad-hoc room.
+        if (conn.dead) return;
         // A waiting bozo's hoink went nowhere, and only a hoink gets an answer
         // from the server: dropping it makes the client reconnect and hoink to
         // the host that is now here.
@@ -342,6 +345,7 @@ pub const Bigtop = struct {
         conn.room = room;
         room.bozos.append(self.gpa, conn) catch return self.drop(conn);
         self.upgradeTo(conn, key, .bozo);
+        if (conn.dead) return;
         if (hosted) {
             self.toHost(room, &conn.id, "join", null);
         } else {
