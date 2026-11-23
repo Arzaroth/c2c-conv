@@ -51,7 +51,7 @@ pub fn bozoUrl(gpa: std.mem.Allocator, url: []const u8, room: []const u8, token:
     return out.toOwnedSlice(gpa);
 }
 
-pub fn uplinkPath(gpa: std.mem.Allocator, prefix: []const u8, room: []const u8, token: []const u8) ![]u8 {
+pub fn uplinkPath(gpa: std.mem.Allocator, prefix: []const u8, room: []const u8, token: []const u8, key: ?[]const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     try out.appendSlice(gpa, prefix);
@@ -59,6 +59,10 @@ pub fn uplinkPath(gpa: std.mem.Allocator, prefix: []const u8, room: []const u8, 
     try appendEncoded(gpa, &out, room);
     try out.appendSlice(gpa, "&t=");
     try appendEncoded(gpa, &out, token);
+    if (key) |k| {
+        try out.appendSlice(gpa, "&k=");
+        try appendEncoded(gpa, &out, k);
+    }
     return out.toOwnedSlice(gpa);
 }
 

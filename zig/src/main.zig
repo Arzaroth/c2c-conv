@@ -52,7 +52,8 @@ const USAGE =
     \\usage:
     \\  c2c host [-s NAME] [-p PORT] [--bind ADDR] [--cwd DIR] [--tunnel]
     \\           [--yolo | --mode gallery|yolo] [--outbox drain|through]
-    \\           [--bigtop wss://HOST] [--room NAME] [--token SECRET] [-- <claude args>]
+    \\           [--bigtop wss://HOST] [--room NAME] [--room-key KEY] [--token SECRET]
+    \\           [-- <claude args>]
     \\  c2c invite [-s NAME]   the links again, the whiteface one included
     \\  c2c say <text>         post a line to the f2f lane, which claude never sees
     \\  c2c ctl <status|who|list|mode gallery|mode yolo|trust WHO gallery|yolo|default

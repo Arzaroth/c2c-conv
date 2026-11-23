@@ -48,6 +48,7 @@ const BACKOFF_MAX = 15_000;
 const Uplink = struct {
     url: []const u8,
     room: []const u8,
+    key: ?[]const u8,
     client: WsClient,
     next_try: i64 = 0,
     backoff: i64 = BACKOFF_MIN,
@@ -212,7 +213,7 @@ pub const Server = struct {
         };
         current = &self;
         self.io = io;
-        if (cfg.bigtop) |b| self.uplink = .{ .url = b.url, .room = b.room, .client = .{ .target = try uplink.parseUrl(b.url) } };
+        if (cfg.bigtop) |b| self.uplink = .{ .url = b.url, .room = b.room, .key = b.key, .client = .{ .target = try uplink.parseUrl(b.url) } };
         self.policy.mode = cfg.mode;
         self.outbox.mode = cfg.outbox_mode;
         self.token = try gpa.dupe(u8, cfg.token);
@@ -306,7 +307,7 @@ pub const Server = struct {
             .outbox = queued.items,
             .f2f = self.lane.history(),
             .claude = .{ .sessionId = self.tail.session_id, .cwd = self.cfg.cwd, .args = self.cfg.claude_args },
-            .bigtop = if (self.uplink) |u| .{ .url = u.url, .room = u.room } else null,
+            .bigtop = if (self.uplink) |u| .{ .url = u.url, .room = u.room, .key = u.key } else null,
             .tunnel = if (self.tunnel) |t| .{ .wanted = true, .pid = if (t.pid > 0) t.pid else null, .url = t.url } else .{},
         }) catch |err| std.debug.print("[snapshot] {s}\n", .{@errorName(err)});
     }
@@ -1143,7 +1144,7 @@ pub const Server = struct {
     fn connectUplink(self: *Server) void {
         const u = if (self.uplink) |*u| u else return;
         if (u.client.state != .idle or clock.monoMs() < u.next_try) return;
-        const where = uplink.uplinkPath(self.gpa, u.client.target.prefix, u.room, self.token) catch return;
+        const where = uplink.uplinkPath(self.gpa, u.client.target.prefix, u.room, self.token, u.key) catch return;
         defer self.gpa.free(where);
         u.client.connect(self.gpa, self.io, where) catch |err| {
             if (err != error.Closed) std.debug.print("[bigtop] {s}\n", .{@errorName(err)});

@@ -19,6 +19,7 @@ const Options = struct {
     limit: i64 = 100,
     bigtop: ?[]const u8 = null,
     room: ?[]const u8 = null,
+    room_key: ?[]const u8 = null,
     tunnel: bool = false,
     url: ?[]const u8 = null,
     name: ?[]const u8 = null,
@@ -75,6 +76,9 @@ fn parse(arena: std.mem.Allocator, args: []const [:0]const u8) !Options {
         } else if (eql(u8, a, "--room")) {
             i += 1;
             o.room = args[i];
+        } else if (eql(u8, a, "--room-key")) {
+            i += 1;
+            o.room_key = args[i];
         } else if (eql(u8, a, "--f2f")) {
             try o.kinds.append(arena, "f2f");
         } else if (eql(u8, a, "--kind")) {
@@ -129,7 +133,9 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
 
     // A bigtop refuses a short token, and the uplink would retry forever with
     // nothing on screen saying why.
-    if (o.token) |t| if (t.len < 8) die("--token must be at least 8 characters: it is the only thing protecting the session", .{});
+    if (o.token) |t| if (t.len < 8 or t.len > 256) die("--token must be 8 to 256 characters: it is the only thing protecting the session", .{});
+    const room_key = o.room_key orelse init.environ_map.get("C2C_ROOM_KEY");
+    if (room_key) |k| if (k.len < 8 or k.len > 256) die("the room key must be 8 to 256 characters, like the one in the bigtop's rooms file", .{});
     // Caught here rather than by the server after the fork, which would only
     // point at a log: a second shared session hits it every time.
     if (sys.listenTcp(o.bind, o.port)) |fd| {
@@ -164,7 +170,7 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
         .home = init.environ_map.get("HOME") orelse "/",
         .outbox_mode = o.outbox,
         .claude_args = o.passthrough.items,
-        .bigtop = if (o.bigtop) |url| .{ .url = url, .room = o.room orelse o.session } else null,
+        .bigtop = if (o.bigtop) |url| .{ .url = url, .room = o.room orelse o.session, .key = room_key } else null,
         .tunnel = o.tunnel,
         .cloudflared = try @import("tunnel.zig").resolve(arena, init.environ_map, cwd),
     });

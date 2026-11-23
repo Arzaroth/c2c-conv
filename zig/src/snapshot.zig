@@ -21,6 +21,7 @@ pub const Tunnel = struct {
 pub const Bigtop = struct {
     url: []const u8,
     room: []const u8,
+    key: ?[]const u8 = null,
 };
 
 // What a new server needs to bring claude back: the conversation to resume,
