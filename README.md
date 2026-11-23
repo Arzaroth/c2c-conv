@@ -58,7 +58,7 @@ to `dist/test`, then builds `zig/zig-out/bin/c2c` with the client embedded.
 
 ```sh
 mise trust && mise run install     # pnpm install, build, then symlink ~/.local/bin/c2c
-c2c --version                      # c2c-conv 0.3.5
+c2c --version                      # c2c-conv 0.4.0
 ```
 
 `mise tasks` lists the rest: `deps`, `build`, `test`, `check`, `host`, `local`,
@@ -101,7 +101,7 @@ Each argument reaches claude as one argument, so ones containing spaces survive.
 `c2c host` returns once the session is up and prints its links:
 
 ```
-c2c-conv 0.3.5 - session "c2c" is live
+c2c-conv 0.4.0 - session "c2c" is live
 
   how your bozo gets in:
     ssh       ssh -N -L 7331:127.0.0.1:7331 you@your-machine

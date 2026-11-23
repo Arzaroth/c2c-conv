@@ -3,7 +3,7 @@
 What is left, and why each thing is worth doing. Grounded in the code as it
 stands after the Zig server replaced the TS one and tmux.
 
-Done since v0.3.6 (unreleased): the server is one Zig binary on libghostty-vt
+Done in v0.4.0: the server is one Zig binary on libghostty-vt
 with the client embedded and no tmux, and 0.3.6's reserved rooms, waiting
 bozos, `/clear` following, unsubmitted detection and full-screen scrollback
 came across to it; the host is the whiteface; `c2c restart` resurrects claude
