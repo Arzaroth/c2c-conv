@@ -505,7 +505,13 @@ pub const Server = struct {
         const now = clock.monoMs();
         if (now - self.tail_polled < 250) return;
         self.tail_polled = now;
-        self.tail.poll(self, onTranscript);
+        if (self.tail.poll(self, onTranscript)) {
+            // The same message a bozo gets on arrival, so every client already
+            // does the right thing with an empty one.
+            self.broadcastJson(.{ .type = "transcript:history", .entries = &[_]transcript.Entry{} });
+            self.broadcastJson(.{ .type = "notice", .text = "the session was cleared - the history went with it" });
+            self.snapshot_dirty = true;
+        }
     }
 
     fn onTranscript(self: *Server, entry: transcript.Entry) void {

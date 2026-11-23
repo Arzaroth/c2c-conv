@@ -4,6 +4,9 @@ const clock = @import("clock.zig");
 
 pub const MAX_HISTORY = 500;
 const RETRY_MS = 500;
+// How often the descriptor is re-read to see whether claude has moved on: only
+// faster than somebody noticing the history has gone quiet.
+const FOLLOW_MS = 3000;
 const MAX_LINE = 4 * 1024 * 1024;
 
 pub const Entry = struct {
@@ -86,6 +89,7 @@ pub const Tail = struct {
     session_id: ?[]u8 = null,
     cwd: ?[]u8 = null,
     next_try: i64 = 0,
+    next_follow: i64 = 0,
     partial: std.ArrayList(u8) = .empty,
     history: std.ArrayList(Stored) = .empty,
 
@@ -111,7 +115,58 @@ pub const Tail = struct {
     }
 
     // New entries since the last poll go to `sink`, which must not keep them.
-    pub fn poll(self: *Tail, ctx: anytype, comptime sink: fn (@TypeOf(ctx), Entry) void) void {
+    // Returns true when claude moved to a new session and the history went.
+    pub fn poll(self: *Tail, ctx: anytype, comptime sink: fn (@TypeOf(ctx), Entry) void) bool {
+        const reset = self.follow();
+        self.read(ctx, sink);
+        return reset;
+    }
+
+    // /clear leaves the pane, the pid and the descriptor where they are and
+    // writes a new session id into it. A tail pinned to the file it found at
+    // start goes quiet for good, with nothing anywhere saying why. What came
+    // before is not in the session's context any more, so it is dropped.
+    fn follow(self: *Tail) bool {
+        const known = self.session_id orelse return false;
+        const now = clock.monoMs();
+        if (now < self.next_follow) return false;
+        self.next_follow = now + FOLLOW_MS;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const desc = self.descriptor(arena.allocator()) catch return false;
+        if (std.mem.eql(u8, desc.session_id, known)) return false;
+        const id = self.gpa.dupe(u8, desc.session_id) catch return false;
+        const cwd = self.gpa.dupe(u8, desc.cwd) catch {
+            self.gpa.free(id);
+            return false;
+        };
+        if (self.fd >= 0) _ = c.close(self.fd);
+        self.fd = -1;
+        self.next_try = 0;
+        self.gpa.free(known);
+        if (self.cwd) |old| self.gpa.free(old);
+        self.session_id = id;
+        self.cwd = cwd;
+        self.partial.clearRetainingCapacity();
+        for (self.history.items) |*h| h.arena.deinit();
+        self.history.clearRetainingCapacity();
+        return true;
+    }
+
+    const Descriptor = struct { session_id: []const u8, cwd: []const u8 };
+
+    fn descriptor(self: *Tail, a: std.mem.Allocator) !Descriptor {
+        const desc_path = try std.fmt.allocPrintSentinel(a, "{s}/.claude/sessions/{d}.json", .{ self.home, self.pid }, 0);
+        const raw = try readSmall(a, desc_path);
+        const desc = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
+        if (desc != .object) return error.BadDescriptor;
+        return .{
+            .session_id = str(desc.object, "sessionId") orelse return error.BadDescriptor,
+            .cwd = str(desc.object, "cwd") orelse return error.BadDescriptor,
+        };
+    }
+
+    fn read(self: *Tail, ctx: anytype, comptime sink: fn (@TypeOf(ctx), Entry) void) void {
         if (self.fd < 0) {
             const now = clock.monoMs();
             if (now < self.next_try) return;
@@ -164,14 +219,14 @@ pub const Tail = struct {
         defer arena.deinit();
         const a = arena.allocator();
         if (self.session_id == null) {
-            const desc_path = try std.fmt.allocPrintSentinel(a, "{s}/.claude/sessions/{d}.json", .{ self.home, self.pid }, 0);
-            const raw = try readSmall(a, desc_path);
-            const desc = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{});
-            if (desc != .object) return error.BadDescriptor;
-            const session_id = str(desc.object, "sessionId") orelse return error.BadDescriptor;
-            const cwd = str(desc.object, "cwd") orelse return error.BadDescriptor;
-            self.session_id = try self.gpa.dupe(u8, session_id);
-            self.cwd = try self.gpa.dupe(u8, cwd);
+            const desc = try self.descriptor(a);
+            self.session_id = try self.gpa.dupe(u8, desc.session_id);
+            self.cwd = self.gpa.dupe(u8, desc.cwd) catch |err| {
+                self.gpa.free(self.session_id.?);
+                self.session_id = null;
+                return err;
+            };
+            self.next_follow = clock.monoMs() + FOLLOW_MS;
         }
         const slug = try projectSlug(a, self.cwd.?);
         const path = try std.fmt.allocPrintSentinel(a, "{s}/.claude/projects/{s}/{s}.jsonl", .{ self.home, slug, self.session_id.? }, 0);
