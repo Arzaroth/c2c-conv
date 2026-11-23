@@ -766,7 +766,11 @@ pub const Zavatta = struct {
                     } else if (eql(u8, kind, "rejected")) {
                         answer = std.fmt.allocPrint(self.gpa, "Not sent: {s}.", .{str(obj, "reason") orelse "refused"}) catch null;
                     } else if (eql(u8, kind, "policy:held")) {
-                        answer = std.fmt.allocPrint(self.gpa, "Not delivered: the session is {s}.", .{str(obj, "state") orelse "busy"}) catch null;
+                        const state = str(obj, "state") orelse "busy";
+                        answer = if (eql(u8, state, "unsubmitted"))
+                            self.gpa.dupe(u8, "Not delivered: it was typed into the box but never went in. The host can press Enter to finish it.") catch null
+                        else
+                            std.fmt.allocPrint(self.gpa, "Not delivered: the session is {s}.", .{state}) catch null;
                     }
                 },
                 .press => if (eql(u8, kind, "key:refused")) {

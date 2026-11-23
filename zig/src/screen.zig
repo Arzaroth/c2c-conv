@@ -127,6 +127,31 @@ pub fn history(t: *vt.Terminal) History {
     };
 }
 
+// Whether the box still holds the message just typed into it. The box wraps
+// and breaks words anywhere, so whitespace is ignored, and only the head of the
+// text is compared: claude reflows and decorates the rest.
+pub fn boxHolds(box: ?[]const u8, text: []const u8) bool {
+    const held = box orelse return false;
+    var want: [40]u8 = undefined;
+    var n: usize = 0;
+    for (text) |ch| {
+        if (n == want.len) break;
+        if (!std.ascii.isWhitespace(ch)) {
+            want[n] = ch;
+            n += 1;
+        }
+    }
+    if (n == 0) return false;
+    var i: usize = 0;
+    for (held) |ch| {
+        if (std.ascii.isWhitespace(ch)) continue;
+        if (i == n) return true;
+        if (ch != want[i]) return false;
+        i += 1;
+    }
+    return i == n;
+}
+
 fn startsWithAfterSpace(line: []const u8, prefix: []const u8) bool {
     return std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), prefix);
 }

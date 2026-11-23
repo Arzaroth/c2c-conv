@@ -7,7 +7,9 @@ pub const RETRY_MS = 400;
 
 pub const Mode = enum { drain, through };
 
-pub const HoldReason = enum { dead, @"copy-mode", dialog, busy, prompt, unknown, draft, @"error" };
+// unsubmitted is the one that is not a wait: the text reached the box and the
+// Enter after it did not send it.
+pub const HoldReason = enum { dead, @"copy-mode", dialog, busy, prompt, unknown, draft, @"error", unsubmitted };
 
 pub const Entry = struct {
     id: u32,

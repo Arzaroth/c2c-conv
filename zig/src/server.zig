@@ -142,7 +142,7 @@ const Delivery = union(enum) {
     idle,
     backoff: i64,
     typed: i64,
-    settle: struct { deadline: i64, next: i64, empties: u8 },
+    settle: struct { deadline: i64, next: i64, empties: u8, again: bool = false },
 };
 
 var current: *Server = undefined;
@@ -566,7 +566,7 @@ pub const Server = struct {
                 self.delivery = .{ .settle = .{ .deadline = now + settle_ms, .next = now + 250, .empties = 0 } };
             },
             .settle => |*s| {
-                if (now >= s.deadline) return self.settleHead(.ok);
+                if (now >= s.deadline) return self.unsettled(now, s.again);
                 if (now < s.next) return;
                 s.next = now + 150;
                 if (self.readDraft()) |drafted| {
@@ -579,6 +579,28 @@ pub const Server = struct {
                 s.empties = 0;
             },
         }
+    }
+
+    // The box never read empty. Through mode may not be drawing it at all, and
+    // a box that cannot be found says nothing stayed. Ours still in it: a bare
+    // Enter finishes it, cheaper and safer than typing it again on top. Retrying
+    // instead would read our own text as a draft and hold behind it forever.
+    fn unsettled(self: *Server, now: i64, again: bool) void {
+        if (self.outbox.mode == .through) return self.settleHead(.ok);
+        const entry = self.outbox.next() orelse return self.settleHead(.ok);
+        var snap = self.snapshot() orelse return self.settleHead(.ok);
+        defer snap.deinit();
+        const box = snap.draft() orelse return self.settleHead(.ok);
+        if (!again and screen.boxHolds(box, entry.text)) {
+            var buf: [32]u8 = undefined;
+            const enter = keys.encode(&self.term, "Enter", &buf) catch "\r";
+            self.pty.write(enter) catch return self.settleHead(.{ .fail = .@"error" });
+            std.debug.print("[outbox] o{d} still in the box, a second Enter\n", .{entry.id});
+            self.delivery = .{ .settle = .{ .deadline = now + 5000, .next = now + 250, .empties = 0, .again = true } };
+            return;
+        }
+        std.debug.print("[outbox] o{d} was typed but never went in\n", .{entry.id});
+        self.settleHead(.{ .fail = .unsubmitted });
     }
 
     fn attempt(self: *Server, now: i64) void {
@@ -1532,6 +1554,7 @@ pub fn holdText(reason: outbox.HoldReason) []const u8 {
         .dead => "the pane is gone",
         .@"error" => "the write failed",
         .prompt => "the pane is prompt",
+        .unsubmitted => "it was typed into the box but never went in - press Enter on the keypad to send it",
     };
 }
 
