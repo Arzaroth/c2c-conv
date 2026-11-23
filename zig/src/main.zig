@@ -13,6 +13,7 @@ test {
     _ = @import("snapshot.zig");
     _ = @import("bigtop.zig");
     _ = @import("uplink.zig");
+    _ = @import("wsclient.zig");
     _ = @import("tunnel.zig");
     _ = @import("zavatta.zig");
 }

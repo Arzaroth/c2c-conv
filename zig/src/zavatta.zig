@@ -8,6 +8,7 @@ const sys = @import("sys.zig");
 const ws = @import("ws.zig");
 const clock = @import("clock.zig");
 const uplink = @import("uplink.zig");
+const WsClient = @import("wsclient.zig").WsClient;
 const version = @import("version.zig");
 
 pub const WAIT_MS = 60_000;
@@ -182,14 +183,8 @@ pub const Zavatta = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     opts: Options,
-    target: uplink.Target,
+    client: WsClient,
     path: []u8,
-    fd: c_int = -1,
-    state_ws: enum { idle, handshake, open } = .idle,
-    response: std.ArrayList(u8) = .empty,
-    parser: ws.Parser = .{ .from_client = false },
-    out: std.ArrayList(u8) = .empty,
-    key: [24]u8 = undefined,
     joined: bool = false,
     ended: bool = false,
     retry_ms: i64 = RETRY_MIN_MS,
@@ -227,12 +222,13 @@ pub const Zavatta = struct {
             .gpa = gpa,
             .io = io,
             .opts = opts,
-            .target = try uplink.parseUrl(ws_url.url),
+            .client = .{ .target = try uplink.parseUrl(ws_url.url) },
             .path = ws_url.path,
             .roster_arena = .init(gpa),
         };
         defer self.roster_arena.deinit();
         defer gpa.free(self.path);
+        defer self.client.deinit(gpa);
         _ = c.signal(c.SIGPIPE, c.SIG_IGN);
         sys.setNonBlocking(0);
 
@@ -253,13 +249,13 @@ pub const Zavatta = struct {
     fn tick(self: *Zavatta, serve: bool) !void {
         var fds = [_]c.struct_pollfd{
             .{ .fd = if (serve) 0 else -1, .events = c.POLLIN, .revents = 0 },
-            .{ .fd = self.fd, .events = if (self.out.items.len > 0) c.POLLIN | c.POLLOUT else c.POLLIN, .revents = 0 },
+            .{ .fd = self.client.fd, .events = if (self.client.wantsWrite()) c.POLLIN | c.POLLOUT else c.POLLIN, .revents = 0 },
         };
         _ = c.poll(&fds, 2, 50);
         if (fds[1].revents & (c.POLLIN | c.POLLHUP | c.POLLERR) != 0) self.readSocket();
         if (fds[1].revents & c.POLLOUT != 0) self.flushSocket();
         if (fds[0].revents & (c.POLLIN | c.POLLHUP) != 0) try self.readStdin();
-        if (self.state_ws == .idle and self.joined and !self.ended and clock.monoMs() >= self.next_try) self.connect();
+        if (self.client.state == .idle and self.joined and !self.ended and clock.monoMs() >= self.next_try) self.connect();
         self.expireParked();
         self.flushPush(false);
     }
@@ -267,20 +263,7 @@ pub const Zavatta = struct {
     // The socket.
 
     fn connect(self: *Zavatta) void {
-        const fd = uplink.spawn(self.gpa, self.io, self.target) catch return self.retry();
-        var nonce: [16]u8 = undefined;
-        _ = c.getrandom(&nonce, nonce.len, 0);
-        _ = std.base64.standard.Encoder.encode(&self.key, &nonce);
-        const request = std.fmt.allocPrint(self.gpa, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n", .{ self.path, self.target.host, &self.key }) catch return;
-        defer self.gpa.free(request);
-        self.fd = fd;
-        self.state_ws = .handshake;
-        self.response.clearRetainingCapacity();
-        self.out.clearRetainingCapacity();
-        self.parser.deinit(self.gpa);
-        self.parser = .{ .from_client = false };
-        self.out.appendSlice(self.gpa, request) catch return self.closed();
-        self.flushSocket();
+        self.client.connect(self.gpa, self.io, self.path) catch return self.closed();
     }
 
     fn retry(self: *Zavatta) void {
@@ -292,56 +275,31 @@ pub const Zavatta = struct {
     // A dropped socket is a server restarting as often as a session ending,
     // and only a bye says which, so the agent keeps its tools and reconnects.
     fn closed(self: *Zavatta) void {
-        if (self.fd >= 0) _ = c.close(self.fd);
-        self.fd = -1;
-        self.state_ws = .idle;
+        self.client.close();
         self.connected = false;
         for (self.parked.items) |p| if (p.kind == .wait) self.answerParked(p, "The connection to the session closed while waiting.", true);
         self.clearParked(.wait);
         self.retry();
     }
 
-    fn readSocket(self: *Zavatta) void {
-        while (self.fd >= 0) {
-            const n = c.read(self.fd, &self.buf, self.buf.len);
-            if (n == 0) return self.closed();
-            if (n < 0) {
-                if (!sys.wouldBlock()) self.closed();
-                return;
-            }
-            var bytes: []const u8 = self.buf[0..@intCast(n)];
-            if (self.state_ws == .handshake) {
-                self.response.appendSlice(self.gpa, bytes) catch return self.closed();
-                if (self.response.items.len > 8192) return self.closed();
-                const end = std.mem.indexOf(u8, self.response.items, "\r\n\r\n") orelse continue;
-                const status_end = std.mem.indexOf(u8, self.response.items, "\r\n") orelse end;
-                if (std.mem.indexOf(u8, self.response.items[0..status_end], " 101") == null) return self.closed();
-                self.state_ws = .open;
-                const rest = self.gpa.dupe(u8, self.response.items[end + 4 ..]) catch return self.closed();
-                defer self.gpa.free(rest);
-                self.response.clearRetainingCapacity();
-                self.sendJson(.{ .type = "hoink", .name = self.opts.name });
-                bytes = rest;
-            }
-            self.parser.feed(self.gpa, bytes) catch return self.closed();
-            while (self.fd >= 0) {
-                const msg = self.parser.next(self.gpa) catch return self.closed();
-                switch (msg orelse break) {
-                    .text => |text| self.onMessage(text),
-                    .ping => |p| self.frame(.pong, p),
-                    .close => return self.closed(),
-                    .binary, .pong => {},
-                }
-            }
+    const Events = struct {
+        z: *Zavatta,
+
+        pub fn onOpen(e: Events) void {
+            e.z.sendJson(.{ .type = "hoink", .name = e.z.opts.name });
         }
+
+        pub fn onText(e: Events, text: []const u8) void {
+            e.z.onMessage(text);
+        }
+    };
+
+    fn readSocket(self: *Zavatta) void {
+        self.client.read(self.gpa, &self.buf, Events{ .z = self }) catch self.closed();
     }
 
     fn frame(self: *Zavatta, opcode: ws.Opcode, payload: []const u8) void {
-        if (self.state_ws != .open) return;
-        var mask: [4]u8 = undefined;
-        _ = c.getrandom(&mask, mask.len, 0);
-        ws.appendClientFrame(self.gpa, &self.out, opcode, payload, mask) catch return self.closed();
-        self.flushSocket();
+        self.client.frame(self.gpa, opcode, payload) catch self.closed();
     }
 
     fn sendJson(self: *Zavatta, value: anytype) void {
@@ -351,13 +309,7 @@ pub const Zavatta = struct {
     }
 
     fn flushSocket(self: *Zavatta) void {
-        while (self.fd >= 0 and self.out.items.len > 0) {
-            const n = sys.send(self.fd, self.out.items) catch return self.closed();
-            if (n == 0) return;
-            const rest = self.out.items.len - n;
-            std.mem.copyForwards(u8, self.out.items[0..rest], self.out.items[n..]);
-            self.out.shrinkRetainingCapacity(rest);
-        }
+        self.client.flush() catch self.closed();
     }
 
     // What arrives from the server.
@@ -643,7 +595,7 @@ pub const Zavatta = struct {
     }
 
     fn requireOpen(self: *Zavatta, id: []const u8) bool {
-        if (self.state_ws == .open) return true;
+        if (self.client.state == .open) return true;
         self.fail(id, if (self.joined and !self.ended) "not connected to the session right now - reconnecting, try again in a moment" else "not connected to the session");
         return false;
     }

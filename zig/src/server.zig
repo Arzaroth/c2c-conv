@@ -16,6 +16,7 @@ const transcript = @import("transcript.zig");
 const ledger_mod = @import("ledger.zig");
 const snapshot_mod = @import("snapshot.zig");
 const uplink = @import("uplink.zig");
+const WsClient = @import("wsclient.zig").WsClient;
 const tunnel_mod = @import("tunnel.zig");
 
 pub const Config = struct {
@@ -47,15 +48,9 @@ const BACKOFF_MAX = 15_000;
 const Uplink = struct {
     url: []const u8,
     room: []const u8,
-    target: uplink.Target,
-    fd: c_int = -1,
-    state: enum { idle, handshake, open } = .idle,
+    client: WsClient,
     next_try: i64 = 0,
     backoff: i64 = BACKOFF_MIN,
-    response: std.ArrayList(u8) = .empty,
-    parser: ws.Parser = .{ .from_client = false },
-    out: std.ArrayList(u8) = .empty,
-    key: [24]u8 = undefined,
 };
 
 const DEFAULT_SCROLLBACK = 5000;
@@ -217,7 +212,7 @@ pub const Server = struct {
         };
         current = &self;
         self.io = io;
-        if (cfg.bigtop) |b| self.uplink = .{ .url = b.url, .room = b.room, .target = try uplink.parseUrl(b.url) };
+        if (cfg.bigtop) |b| self.uplink = .{ .url = b.url, .room = b.room, .client = .{ .target = try uplink.parseUrl(b.url) } };
         self.policy.mode = cfg.mode;
         self.outbox.mode = cfg.outbox_mode;
         self.token = try gpa.dupe(u8, cfg.token);
@@ -336,12 +331,7 @@ pub const Server = struct {
         self.keys_queued.deinit(self.gpa);
         if (self.ledger) |*l| l.close();
         if (self.tunnel_log.len > 0) self.gpa.free(self.tunnel_log);
-        if (self.uplink) |*u| {
-            if (u.fd >= 0) _ = c.close(u.fd);
-            u.response.deinit(self.gpa);
-            u.parser.deinit(self.gpa);
-            u.out.deinit(self.gpa);
-        }
+        if (self.uplink) |*u| u.client.deinit(self.gpa);
         self.gpa.free(self.token);
         self.gpa.free(self.wf_token);
     }
@@ -404,9 +394,7 @@ pub const Server = struct {
             self.sendFrame(conn, .close, "");
             if (conn.via == .local) _ = sys.send(conn.fd, conn.out.items) catch {};
         }
-        if (self.uplink) |*u| if (u.fd >= 0) {
-            _ = sys.send(u.fd, u.out.items) catch {};
-        };
+        if (self.uplink) |*u| u.client.flush() catch {};
         if (self.pane_alive) {
             _ = c.kill(self.pty.pid, c.SIGHUP);
             var status: c_int = 0;
@@ -441,8 +429,8 @@ pub const Server = struct {
             const ev: c_short = if (ctl.out.items.len > 0) c.POLLIN | c.POLLOUT else c.POLLIN;
             try fds.append(self.gpa, .{ .fd = ctl.fd, .events = ev, .revents = 0 });
         }
-        const up_fd: c_int = if (self.uplink) |u| u.fd else -1;
-        const up_ev: c_short = if (self.uplink) |u| (if (u.out.items.len > 0) c.POLLIN | c.POLLOUT else c.POLLIN) else 0;
+        const up_fd: c_int = if (self.uplink) |u| u.client.fd else -1;
+        const up_ev: c_short = if (self.uplink) |u| (if (u.client.wantsWrite()) c.POLLIN | c.POLLOUT else c.POLLIN) else 0;
         try fds.append(self.gpa, .{ .fd = up_fd, .events = up_ev, .revents = 0 });
 
         _ = c.poll(fds.items.ptr, @intCast(fds.items.len), 50);
@@ -1147,33 +1135,20 @@ pub const Server = struct {
 
     fn anyBigtopBozo(self: *Server) bool {
         const u = self.uplink orelse return false;
-        if (u.state != .open) return false;
+        if (u.client.state != .open) return false;
         for (self.conns.items) |conn| if (conn.via == .bigtop and conn.hoinked and !conn.dead) return true;
         return false;
     }
 
     fn connectUplink(self: *Server) void {
         const u = if (self.uplink) |*u| u else return;
-        if (u.state != .idle or clock.monoMs() < u.next_try) return;
-        const fd = uplink.spawn(self.gpa, self.io, u.target) catch |err| {
-            std.debug.print("[bigtop] {s}\n", .{@errorName(err)});
-            return self.uplinkRetry();
+        if (u.client.state != .idle or clock.monoMs() < u.next_try) return;
+        const where = uplink.uplinkPath(self.gpa, u.client.target.prefix, u.room, self.token) catch return;
+        defer self.gpa.free(where);
+        u.client.connect(self.gpa, self.io, where) catch |err| {
+            if (err != error.Closed) std.debug.print("[bigtop] {s}\n", .{@errorName(err)});
+            return self.uplinkClosed();
         };
-        var nonce: [16]u8 = undefined;
-        _ = c.getrandom(&nonce, nonce.len, 0);
-        _ = std.base64.standard.Encoder.encode(&u.key, &nonce);
-        const target = uplink.uplinkPath(self.gpa, u.target.prefix, u.room, self.token) catch return;
-        defer self.gpa.free(target);
-        const request = std.fmt.allocPrint(self.gpa, "GET {s} HTTP/1.1\r\nHost: {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n", .{ target, u.target.host, &u.key }) catch return;
-        defer self.gpa.free(request);
-        u.fd = fd;
-        u.state = .handshake;
-        u.response.clearRetainingCapacity();
-        u.out.clearRetainingCapacity();
-        u.parser.deinit(self.gpa);
-        u.parser = .{ .from_client = false };
-        u.out.appendSlice(self.gpa, request) catch return self.uplinkClosed();
-        self.flushUplink();
     }
 
     fn uplinkRetry(self: *Server) void {
@@ -1185,59 +1160,32 @@ pub const Server = struct {
     // Every bigtop bozo goes with the uplink; their browsers reconnect.
     fn uplinkClosed(self: *Server) void {
         const u = if (self.uplink) |*u| u else return;
-        if (u.fd >= 0) _ = c.close(u.fd);
-        if (u.state == .open) std.debug.print("[bigtop] uplink closed\n", .{});
-        u.fd = -1;
-        u.state = .idle;
+        if (u.client.state == .open) std.debug.print("[bigtop] uplink closed\n", .{});
+        u.client.close();
         for (self.conns.items) |conn| if (conn.via == .bigtop) self.drop(conn);
         self.uplinkRetry();
     }
 
+    const UplinkEvents = struct {
+        server: *Server,
+
+        pub fn onOpen(e: UplinkEvents) void {
+            const u = &e.server.uplink.?;
+            u.backoff = BACKOFF_MIN;
+            std.debug.print("[bigtop] uplink open, room {s}\n", .{u.room});
+        }
+
+        pub fn onText(e: UplinkEvents, text: []const u8) void {
+            e.server.downlink(text);
+        }
+    };
+
     fn readUplink(self: *Server) void {
         const u = if (self.uplink) |*u| u else return;
-        while (u.fd >= 0) {
-            const n = c.read(u.fd, &self.buf, self.buf.len);
-            if (n == 0) return self.uplinkClosed();
-            if (n < 0) {
-                if (!sys.wouldBlock()) self.uplinkClosed();
-                return;
-            }
-            var bytes: []const u8 = self.buf[0..@intCast(n)];
-            if (u.state == .handshake) {
-                u.response.appendSlice(self.gpa, bytes) catch return self.uplinkClosed();
-                if (u.response.items.len > MAX_REQUEST) return self.uplinkClosed();
-                const end = std.mem.indexOf(u8, u.response.items, "\r\n\r\n") orelse continue;
-                const status = u.response.items[0 .. std.mem.indexOf(u8, u.response.items, "\r\n") orelse end];
-                if (std.mem.indexOf(u8, status, " 101") == null) {
-                    std.debug.print("[bigtop] refused: {s}\n", .{status});
-                    return self.uplinkClosed();
-                }
-                u.state = .open;
-                u.backoff = BACKOFF_MIN;
-                std.debug.print("[bigtop] uplink open, room {s}\n", .{u.room});
-                const rest = self.gpa.dupe(u8, u.response.items[end + 4 ..]) catch return self.uplinkClosed();
-                defer self.gpa.free(rest);
-                u.response.clearRetainingCapacity();
-                bytes = rest;
-                self.feedUplink(bytes);
-                continue;
-            }
-            self.feedUplink(bytes);
-        }
-    }
-
-    fn feedUplink(self: *Server, bytes: []const u8) void {
-        const u = if (self.uplink) |*u| u else return;
-        u.parser.feed(self.gpa, bytes) catch return self.uplinkClosed();
-        while (u.fd >= 0) {
-            const msg = u.parser.next(self.gpa) catch return self.uplinkClosed();
-            switch (msg orelse return) {
-                .text => |text| self.downlink(text),
-                .ping => |payload| self.uplinkFrame(.pong, payload),
-                .close => return self.uplinkClosed(),
-                .binary, .pong => {},
-            }
-        }
+        u.client.read(self.gpa, &self.buf, UplinkEvents{ .server = self }) catch |err| {
+            if (err == error.Refused) std.debug.print("[bigtop] refused: {s}\n", .{u.client.refusal()});
+            self.uplinkClosed();
+        };
     }
 
     fn downlink(self: *Server, text: []const u8) void {
@@ -1277,23 +1225,12 @@ pub const Server = struct {
 
     fn uplinkFrame(self: *Server, opcode: ws.Opcode, payload: []const u8) void {
         const u = if (self.uplink) |*u| u else return;
-        if (u.state != .open) return;
-        if (u.out.items.len + payload.len > MAX_BACKLOG) return self.uplinkClosed();
-        var mask: [4]u8 = undefined;
-        _ = c.getrandom(&mask, mask.len, 0);
-        ws.appendClientFrame(self.gpa, &u.out, opcode, payload, mask) catch return self.uplinkClosed();
-        self.flushUplink();
+        u.client.frame(self.gpa, opcode, payload) catch self.uplinkClosed();
     }
 
     fn flushUplink(self: *Server) void {
         const u = if (self.uplink) |*u| u else return;
-        while (u.fd >= 0 and u.out.items.len > 0) {
-            const n = sys.send(u.fd, u.out.items) catch return self.uplinkClosed();
-            if (n == 0) return;
-            const rest = u.out.items.len - n;
-            std.mem.copyForwards(u8, u.out.items[0..rest], u.out.items[n..]);
-            u.out.shrinkRetainingCapacity(rest);
-        }
+        u.client.flush() catch self.uplinkClosed();
     }
 
     // The control socket: one JSON request per line, one JSON reply per line.
@@ -1404,7 +1341,7 @@ pub const Server = struct {
             defer self.gpa.free(bozos);
             const l = self.links() catch return;
             defer l.deinit(self.gpa);
-            const connected = if (self.uplink) |u| u.state == .open else false;
+            const connected = if (self.uplink) |u| u.client.state == .open else false;
             return self.replyJson(reply, .{ .ok = true, .session = self.cfg.session, .state = self.state, .mode = self.policy.mode, .outboxMode = self.outbox.mode, .bozos = bozos, .pending = self.policy.list(), .outbox = self.outbox.list(), .url = l.url, .tunnel = l.tunnel, .whitefaceUrl = l.whitefaceUrl, .bigtop = if (l.bigtop) |b| .{ .url = b, .connected = connected } else null });
         }
         if (eql(u8, cmd, "who")) {
