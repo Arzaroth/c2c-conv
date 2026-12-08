@@ -88,6 +88,15 @@ run = '"{{config_root}}/zig/zig-out/bin/c2c" stop'
 description = "Build the c2c image, with the image user matching yours"
 run = 'docker build --build-arg UID="$(id -u)" --build-arg GID="$(id -g)" -t c2c-conv "{{config_root}}"'
 
+[tasks."docker:bigtop"]
+description = "Build the bigtop-only image and push it to git.arzaroth.com, tagged with the package version"
+run = '''
+v=$(node -p "require('{{config_root}}/package.json').version")
+img=git.arzaroth.com/arzaroth/c2c-bigtop
+docker build --target bigtop -t "$img:$v" "{{config_root}}"
+docker push "$img:$v"
+'''
+
 [tasks."docker:host"]
 description = "Share the current directory headless from a container, over a tunnel"
 run = 'C2C_UID="$(id -u)" C2C_GID="$(id -g)" docker compose -f "{{config_root}}/compose.yaml" up'

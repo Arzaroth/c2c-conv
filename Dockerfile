@@ -30,6 +30,14 @@ COPY zig zig
 COPY --from=client /src/dist/web dist/web
 RUN cd zig && rm -rf zig-pkg .zig-cache zig-out && /opt/zig/zig build -Doptimize=ReleaseSafe
 
+# A bigtop on its own, for a server: the binary and nothing else.
+# docker build --target bigtop
+FROM debian:bookworm-slim AS bigtop
+COPY --from=server /src/zig/zig-out/bin/c2c /usr/local/bin/c2c
+USER 65532:65532
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/c2c", "bigtop", "--bind", "0.0.0.0", "--port", "8080"]
+
 FROM node:24-bookworm-slim
 
 ARG UID=1000
