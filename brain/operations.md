@@ -54,7 +54,7 @@ release workflow.
 ## The container
 
 `Dockerfile`, three stages: node bundles `web/`; a Debian stage fetches zig
-0.17.1 by sha256 and builds the binary around the bundle; the final image is
+0.17.1 by sha256 and builds the binary around the bundle for a baseline CPU (an image runs on other machines: a native build died with SIGILL on an Ivy Bridge Xeon); the final image is
 node (Claude Code needs it) plus claude, git, cloudflared and the `c2c` binary,
 with no tmux and no c2c source. Use: [features/container.md](features/container.md).
 A fourth stage, `bigtop`, is only built with `--target bigtop`: see
