@@ -9,6 +9,13 @@ than adding to it.
 
 ## [Unreleased]
 
+### Added
+
+- **A bigtop image.** `docker build --target bigtop` makes an image with the
+  binary alone that runs `c2c bigtop` as an unprivileged user, and
+  `mise run docker:bigtop` pushes it to `git.arzaroth.com/arzaroth/c2c-bigtop`.
+  The full image is unchanged.
+
 ## [0.4.0] - 2026-11-23
 
 The server is rewritten in Zig on ghostty's terminal core, and tmux is gone.

@@ -17,6 +17,22 @@ systemctl enable --now c2c-bigtop
 
 An update is the same `install` of the new binary and `systemctl restart c2c-bigtop`.
 
+Or run it as a container. `mise run docker:bigtop` builds the `bigtop` stage of
+the `Dockerfile` (the binary on `debian:bookworm-slim`, as uid 65532, on
+`0.0.0.0:8080`) and pushes it as `git.arzaroth.com/arzaroth/c2c-bigtop:<version>`:
+
+```yaml
+services:
+  bigtop:
+    image: git.arzaroth.com/arzaroth/c2c-bigtop:0.4.0
+    restart: always
+    command: ["--rooms", "/etc/c2c-bigtop/rooms.json"]
+    volumes:
+      - ./rooms.json:/etc/c2c-bigtop/rooms.json:ro   # owned by 65532, mode 0600
+    ports:
+      - "127.0.0.1:7331:8080"
+```
+
 To serve only your own rooms, give the bigtop a rooms file mapping each room
 to a room key, and add `--rooms /etc/c2c-bigtop/rooms.json` to `ExecStart`.
 Create it unreadable from the start rather than tightening it afterwards:

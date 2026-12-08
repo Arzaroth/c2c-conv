@@ -21,6 +21,7 @@ bundles `web/` to `dist/web`), then `zig build -Doptimize=ReleaseSafe` in
 | `mise run zavatta` | join the running session as an MCP bozo on stdio |
 | `mise run status` / `invite` / `stop` | `c2c ctl status`, `c2c invite`, `c2c stop` |
 | `mise run docker:build` / `docker:host` | see [features/container.md](features/container.md) |
+| `mise run docker:bigtop` | build the bigtop-only image and push it as `git.arzaroth.com/arzaroth/c2c-bigtop:<version>` |
 
 `c2c version` prints `c2c-conv` and `package.json`'s version, read at build
 time; there is no git revision in it any more.
@@ -56,6 +57,8 @@ release workflow.
 0.17.1 by sha256 and builds the binary around the bundle; the final image is
 node (Claude Code needs it) plus claude, git, cloudflared and the `c2c` binary,
 with no tmux and no c2c source. Use: [features/container.md](features/container.md).
+A fourth stage, `bigtop`, is only built with `--target bigtop`: see
+[Deploying a bigtop](#deploying-a-bigtop).
 
 ## Repository and remotes
 
@@ -86,6 +89,13 @@ anywhere with `mise run build` (ReleaseSafe, linked against glibc only), copy
 127.0.0.1` under systemd's sandboxing. No node, no checkout on the server. An
 update is the same copy and `systemctl restart c2c-bigtop`. Run by hand,
 `c2c bigtop` defaults to `0.0.0.0:8080`, or `$BIND` / `$PORT`.
+
+Or as a container: the `bigtop` stage of the `Dockerfile` is `debian:bookworm-slim`
+with the binary alone, running as 65532 and listening on `0.0.0.0:8080`; extra
+arguments (`--rooms FILE`) append to `c2c bigtop`. `mise run docker:bigtop`
+builds it and pushes it to `git.arzaroth.com/arzaroth/c2c-bigtop`, tagged with
+`package.json`'s version. A mounted rooms file is owned by 65532 at mode 0600,
+or the bigtop warns that others can read every room's key.
 
 To serve only your own rooms, add `--rooms /etc/c2c-bigtop/rooms.json` to
 `ExecStart`: a JSON object of room name to room key, owned by the `c2c` user

@@ -22,7 +22,9 @@ Three stages (`Dockerfile`):
    Claude Code needs it.
 
 No tmux and no c2c source in the final image, just the binary
-([../decisions.md](../decisions.md#0019-one-binary-nothing-to-install)).
+([../decisions.md](../decisions.md#0019-one-binary-nothing-to-install)). The
+`bigtop` stage, built only with `--target bigtop`, is a server-side image with
+no claude in it ([../operations.md](../operations.md#deploying-a-bigtop)).
 
 ## Running
 
