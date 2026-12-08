@@ -28,7 +28,7 @@ WORKDIR /src
 COPY package.json ./
 COPY zig zig
 COPY --from=client /src/dist/web dist/web
-RUN cd zig && rm -rf zig-pkg .zig-cache zig-out && /opt/zig/zig build -Doptimize=ReleaseSafe
+RUN cd zig && rm -rf zig-pkg .zig-cache zig-out && /opt/zig/zig build -Doptimize=ReleaseSafe -Dcpu=baseline
 
 # A bigtop on its own, for a server: the binary and nothing else.
 # docker build --target bigtop
