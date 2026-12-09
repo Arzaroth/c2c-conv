@@ -4,7 +4,7 @@ const c = @import("c");
 pub const MAX_LEDGER_ROWS = 200_000;
 const PRUNE_EVERY = 500;
 
-pub const Kind = enum { f2f, sent, held, approved, denied, delivered, failed, key, mode, trust, join, leave, whiteface, kick, rotate, start };
+pub const Kind = enum { f2f, sent, held, approved, denied, delivered, failed, key, mode, trust, join, leave, whiteface, kick, rotate, start, claude };
 
 pub const Event = struct {
     kind: Kind,
@@ -161,6 +161,45 @@ pub fn read(arena: std.mem.Allocator, path: [:0]const u8, q: Query) ![]Row {
     return collect(arena, stmt);
 }
 
+// A run goes from one `hosted` start to the next; restarts stay inside it.
+// Runs from before the `claude` kind named no conversation, so the last run
+// stands in for one when it names none.
+const LANE_OF =
+    \\WITH runs AS (
+    \\  SELECT id, lead(id) OVER (ORDER BY id) AS next FROM events WHERE kind = 'start' AND text = 'hosted'
+    \\), named AS (
+    \\  SELECT r.id, r.next FROM runs r
+    \\  WHERE EXISTS (SELECT 1 FROM events e WHERE e.kind = 'claude' AND e.ref = ?1 AND e.id > r.id AND (r.next IS NULL OR e.id < r.next))
+    \\  ORDER BY r.id DESC LIMIT 1
+    \\), unnamed AS (
+    \\  SELECT r.id, r.next FROM runs r
+    \\  WHERE r.next IS NULL AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind = 'claude' AND e.id > r.id)
+    \\), run AS (
+    \\  SELECT * FROM named UNION ALL SELECT * FROM unnamed WHERE NOT EXISTS (SELECT 1 FROM named)
+    \\)
+    \\SELECT id, at, kind, who, bozo, ref, text FROM (
+    \\  SELECT e.* FROM events e, run
+    \\  WHERE e.kind = 'f2f' AND e.id > run.id AND (run.next IS NULL OR e.id < run.next)
+    \\  ORDER BY e.id DESC LIMIT ?2
+    \\) ORDER BY id
+;
+
+// The newest `limit` f2f lines of the run that hosted claude session
+// `session_id`, oldest first.
+pub fn laneOf(arena: std.mem.Allocator, path: [:0]const u8, session_id: []const u8, limit: i64) ![]Row {
+    var db: ?*c.sqlite3 = null;
+    if (c.sqlite3_open_v2(path.ptr, &db, c.SQLITE_OPEN_READONLY, null) != c.SQLITE_OK) {
+        if (db) |d| _ = c.sqlite3_close(d);
+        return error.NoLedger;
+    }
+    defer _ = c.sqlite3_close(db.?);
+    const stmt = prepare(db.?, LANE_OF) orelse return error.NoLedger;
+    defer _ = c.sqlite3_finalize(stmt);
+    bindText(stmt, 1, session_id);
+    _ = c.sqlite3_bind_int64(stmt, 2, limit);
+    return collect(arena, stmt);
+}
+
 fn collect(arena: std.mem.Allocator, stmt: *c.sqlite3_stmt) ![]Row {
     var rows: std.ArrayList(Row) = .empty;
     while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
@@ -224,4 +263,65 @@ test "recorded rows read back, filtered and capped" {
     try std.testing.expectEqual(@as(usize, 1), pct.len);
     const last = try read(a, path, .{ .limit = 1 });
     try std.testing.expectEqualStrings("nope", last[0].text.?);
+}
+
+test "the lane of a conversation is the one its run left, and an old ledger gives its last run" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var name_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&name_buf, "/tmp/c2c-lane-test-{d}.sqlite", .{c.getpid()}, 0);
+    defer {
+        _ = c.unlink(path.ptr);
+        var b: [80]u8 = undefined;
+        _ = c.unlink((std.fmt.bufPrintSentinel(&b, "{s}-wal", .{path}, 0) catch unreachable).ptr);
+        _ = c.unlink((std.fmt.bufPrintSentinel(&b, "{s}-shm", .{path}, 0) catch unreachable).ptr);
+    }
+    var ledger = Ledger.open(path).?;
+    ledger.record(.{ .kind = .start, .who = "host", .text = "hosted" }, 1);
+    ledger.record(.{ .kind = .f2f, .who = "alice", .text = "old run" }, 2);
+    ledger.record(.{ .kind = .start, .who = "host", .text = "hosted" }, 3);
+    ledger.record(.{ .kind = .f2f, .who = "alice", .text = "before the id" }, 4);
+    ledger.record(.{ .kind = .claude, .who = "host", .ref = "conv-a" }, 5);
+    ledger.record(.{ .kind = .start, .who = "host", .text = "restarted" }, 6);
+    ledger.record(.{ .kind = .f2f, .who = "host", .text = "after a restart" }, 7);
+    ledger.close();
+
+    const before = try laneOf(a, path, "conv-a", 200);
+    try std.testing.expectEqual(@as(usize, 2), before.len);
+    try std.testing.expectEqualStrings("before the id", before[0].text.?);
+    try std.testing.expectEqualStrings("after a restart", before[1].text.?);
+    try std.testing.expectEqual(@as(usize, 0), (try laneOf(a, path, "conv-b", 200)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try laneOf(a, path, "conv-a", 1)).len);
+
+    ledger = Ledger.open(path).?;
+    ledger.record(.{ .kind = .start, .who = "host", .text = "hosted" }, 8);
+    ledger.record(.{ .kind = .claude, .who = "host", .ref = "conv-b" }, 9);
+    ledger.record(.{ .kind = .f2f, .who = "bob", .text = "other conversation" }, 10);
+    ledger.close();
+    try std.testing.expectEqualStrings("before the id", (try laneOf(a, path, "conv-a", 200))[0].text.?);
+    try std.testing.expectEqualStrings("other conversation", (try laneOf(a, path, "conv-b", 200))[0].text.?);
+}
+
+test "a ledger from before runs named their conversation gives its last run" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var name_buf: [64]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&name_buf, "/tmp/c2c-lane-old-{d}.sqlite", .{c.getpid()}, 0);
+    defer {
+        _ = c.unlink(path.ptr);
+        var b: [80]u8 = undefined;
+        _ = c.unlink((std.fmt.bufPrintSentinel(&b, "{s}-wal", .{path}, 0) catch unreachable).ptr);
+        _ = c.unlink((std.fmt.bufPrintSentinel(&b, "{s}-shm", .{path}, 0) catch unreachable).ptr);
+    }
+    var ledger = Ledger.open(path).?;
+    ledger.record(.{ .kind = .start, .who = "host", .text = "hosted" }, 1);
+    ledger.record(.{ .kind = .f2f, .who = "alice", .text = "first run" }, 2);
+    ledger.record(.{ .kind = .start, .who = "host", .text = "hosted" }, 3);
+    ledger.record(.{ .kind = .f2f, .who = "alice", .text = "last run" }, 4);
+    ledger.close();
+    const lane = try laneOf(a, path, "anything", 200);
+    try std.testing.expectEqual(@as(usize, 1), lane.len);
+    try std.testing.expectEqualStrings("last run", lane[0].text.?);
 }

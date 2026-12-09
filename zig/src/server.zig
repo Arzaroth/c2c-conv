@@ -196,6 +196,7 @@ pub const Server = struct {
     persisted: i64 = 0,
     typed: ?u32 = null,
     known_session: bool = false,
+    ledger_session: ?[]u8 = null,
     handover: bool = false,
     quiet_since: i64 = 0,
     keys_queued: std.ArrayList(QueuedKey) = .empty,
@@ -320,6 +321,14 @@ pub const Server = struct {
             self.known_session = true;
             self.snapshot_dirty = true;
         }
+        if (self.tail.session_id) |id| {
+            const seen = if (self.ledger_session) |s| std.mem.eql(u8, s, id) else false;
+            if (!seen) {
+                if (self.ledger_session) |s| self.gpa.free(s);
+                self.ledger_session = self.gpa.dupe(u8, id) catch null;
+                self.record(.{ .kind = .claude, .who = "host", .ref = id });
+            }
+        }
         if (self.snapshot_dirty and clock.monoMs() - self.persisted >= 100) self.persist();
     }
 
@@ -334,6 +343,7 @@ pub const Server = struct {
         self.tail.deinit();
         self.keys_queued.deinit(self.gpa);
         if (self.ledger) |*l| l.close();
+        if (self.ledger_session) |s| self.gpa.free(s);
         if (self.tunnel_log.len > 0) self.gpa.free(self.tunnel_log);
         if (self.uplink) |*u| u.client.deinit(self.gpa);
         self.gpa.free(self.token);
