@@ -3,6 +3,9 @@
 The mirror shows the current screen, so a bozo who joins late has no idea what
 came before. The **history** tab is the conversation from the first turn, as
 readable turns: what was asked, what claude said, and which tools it reached for.
+Its tab badge counts only turns newer than the newest one this browser has
+shown you in this room (`web/seen.ts`), so a join does not mark the whole
+history unread.
 
 ## Where it comes from
 

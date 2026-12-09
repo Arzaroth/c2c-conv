@@ -29,14 +29,19 @@ ringmaster running and after `c2c stop`. Newest last, 100 rows by default.
 | `rotate` | the link was reset (the token is never written) | |
 | `start` | `hosted` or `restarted` ([restart.md](restart.md)) | |
 | `claude` | the claude session id the run hosts, in `ref`; again after a `/clear` | |
+| `resumed` | the start row id of the run this one seeded its lane from, `ref` the session id | |
 
 A run is everything from one `hosted` start to the next, restarts included.
 The `claude` rows tie a run to its conversation, which is how a later
-`c2c host -- --resume <id>` finds that run's lane
-([f2f-lane.md](f2f-lane.md)). A ledger from before `claude` rows existed has
-none to match, so the last run stands in, unless it named a conversation.
-This is the one place the ledger is read back into a session: it seeds the lane
-once at start, and a missing or unreadable ledger leaves the lane empty.
+`c2c host -- --resume <id>` finds that run (`runOf`); a ledger from before
+`claude` rows has none to match, so the last run stands in, unless it named a
+conversation. The `resumed` row chains the new run to it, so a conversation's
+lane is its run and every run it continues (`lane`, a recursive query).
+
+The ledger is read back into a session in two places, both for the lane
+([f2f-lane.md](f2f-lane.md)): once at start to seed it, and on `f2f:older`
+to page past what the lane holds. A missing or unreadable ledger leaves the
+lane as it is and answers an empty page.
 
 `delivered` is when it actually reached the pane, which can be long after it was
 released. Who released or dropped a held message is whoever holds the gate, so

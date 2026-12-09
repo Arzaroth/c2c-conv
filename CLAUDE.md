@@ -100,8 +100,9 @@ the next server types it twice.
 ## The ledger is a record, never a path
 
 `ledger.sqlite` (`brain/features/ledger.md`) is written by the server as things
-happen and read by `c2c log`, and once at start by a host that resumes a
-conversation, to seed its lane (`brain/decisions.md` 0022). Nothing waits on
+happen and read by `c2c log`, and for the lane only: once at start by a host
+that resumes a conversation, and on a bozo's `f2f:older` to page past what the
+lane holds (`brain/decisions.md` 0022). Nothing waits on
 it: `Ledger.record` never fails and opening or reading it never fails the
 session, because a full disk must cost the record, not the session. It never
 holds the token.

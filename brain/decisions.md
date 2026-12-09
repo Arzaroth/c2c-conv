@@ -314,6 +314,14 @@ stop is meant to end; and **matching runs by session name alone**, since one
 name hosts many conversations over time. A ledger from before `claude` rows
 falls back to its last run, the one a resume almost always means.
 
+The seeded lines are not written again, so a run that seeded from another names
+it in a `resumed` row, and the lane of a conversation is its run and every run
+it continues. The same chain serves `f2f:older`, which pages older lines from
+the ledger when a bozo scrolls past what the lane holds: the lane keeps 200 in
+memory and the greeting carries 50, but a conversation that ran for weeks has
+thousands. The cursor is a timestamp, inclusive, because the lines in memory
+carry no ledger id; the client drops what it already has.
+
 ### 0019 One binary, nothing to install
 
 0007's point was supply chain surface and a checkout that runs with nothing

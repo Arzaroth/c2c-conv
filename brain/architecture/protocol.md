@@ -111,6 +111,7 @@ everything else as the JSON reply.
 | keys waiting for the pane to go quiet | 32 | `MAX_KEYS`, `zig/src/server.zig` (`key:refused`, `too many keys waiting`) |
 | bozos per session and per bigtop room | 30 | `MAX_BOZOS`, `zig/src/policy.zig` (429 past it) |
 | f2f line / lines kept | 2000 chars / 200 | `MAX_F2F_TEXT`, `F2F_HISTORY`, `zig/src/lane.zig` |
+| f2f lines per `f2f:older` page | 100 | `F2F_PAGE`, `zig/src/server.zig` |
 | bigtop rooms | 64 | `MAX_ROOMS`, `zig/src/bigtop.zig` |
 | ledger rows per session | 200000 | `MAX_LEDGER_ROWS`, `zig/src/ledger.zig` (oldest pruned every 500 inserts) |
 | scrollback request | 10000 lines above the screen | `HISTORY_LIMIT`, `zig/src/server.zig` |
