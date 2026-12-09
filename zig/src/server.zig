@@ -9,7 +9,8 @@ const keys = @import("keys.zig");
 const clock = @import("clock.zig");
 const policy = @import("policy.zig");
 const outbox = @import("outbox.zig");
-const Lane = @import("lane.zig").Lane;
+const lane_mod = @import("lane.zig");
+const Lane = lane_mod.Lane;
 const Pty = @import("pty.zig").Pty;
 const web = @import("web.zig");
 const transcript = @import("transcript.zig");
@@ -259,6 +260,7 @@ pub const Server = struct {
             defer gpa.free(ledger_path);
             self.ledger = ledger_mod.Ledger.open(ledger_path);
         } else |_| {}
+        if (cfg.resumed == null) if (cfg.resume_id) |id| self.laneFromLedger(id);
         self.record(.{ .kind = .start, .who = "host", .text = if (cfg.resumed != null) "restarted" else "hosted" });
         sys.setNonBlocking(self.pty.master);
 
@@ -275,6 +277,24 @@ pub const Server = struct {
             self.persist();
         } else self.removeSnapshot();
         self.shutdown();
+    }
+
+    fn laneFromLedger(self: *Server, session_id: []const u8) void {
+        const p = self.path("ledger.sqlite") catch return;
+        defer self.gpa.free(p);
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const rows = ledger_mod.laneOf(arena.allocator(), p, session_id, lane_mod.F2F_HISTORY) catch return;
+        const msgs = arena.allocator().alloc(lane_mod.Message, rows.len) catch return;
+        for (rows, msgs, 1..) |r, *m, id| m.* = .{
+            .id = @intCast(id),
+            .from = r.who orelse "?",
+            .text = r.text orelse "",
+            .at = r.at,
+            .host = if (r.who) |w| std.mem.eql(u8, w, "host") else false,
+        };
+        self.lane.restore(msgs) catch return;
+        if (rows.len > 0) std.debug.print("[lane] {d} lines back from the ledger, for {s}\n", .{ rows.len, session_id });
     }
 
     fn removeSnapshot(self: *Server) void {
