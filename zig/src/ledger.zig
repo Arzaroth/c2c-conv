@@ -158,7 +158,10 @@ pub fn read(arena: std.mem.Allocator, path: [:0]const u8, q: Query) ![]Row {
         i += 2;
     }
     _ = c.sqlite3_bind_int64(stmt, i, q.limit);
+    return collect(arena, stmt);
+}
 
+fn collect(arena: std.mem.Allocator, stmt: *c.sqlite3_stmt) ![]Row {
     var rows: std.ArrayList(Row) = .empty;
     while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
         try rows.append(arena, .{
