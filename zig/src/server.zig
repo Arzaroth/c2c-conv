@@ -260,8 +260,12 @@ pub const Server = struct {
             defer gpa.free(ledger_path);
             self.ledger = ledger_mod.Ledger.open(ledger_path);
         } else |_| {}
-        if (cfg.resumed == null) if (cfg.resume_id) |id| self.laneFromLedger(id);
+        const seeded = if (cfg.resumed == null) if (cfg.resume_id) |id| self.laneFromLedger(id) else null else null;
         self.record(.{ .kind = .start, .who = "host", .text = if (cfg.resumed != null) "restarted" else "hosted" });
+        if (seeded) |from_run| {
+            var num: [24]u8 = undefined;
+            self.record(.{ .kind = .resumed, .who = "host", .ref = cfg.resume_id, .text = std.fmt.bufPrint(&num, "{d}", .{from_run}) catch null });
+        }
         sys.setNonBlocking(self.pty.master);
 
         if (cfg.tunnel) self.startTunnel();
@@ -279,22 +283,29 @@ pub const Server = struct {
         self.shutdown();
     }
 
-    fn laneFromLedger(self: *Server, session_id: []const u8) void {
-        const p = self.path("ledger.sqlite") catch return;
+    // Returns the run the lane was seeded from, which the new run then names.
+    fn laneFromLedger(self: *Server, session_id: []const u8) ?i64 {
+        const p = self.path("ledger.sqlite") catch return null;
         defer self.gpa.free(p);
+        const from_run = (ledger_mod.runOf(p, session_id) catch return null) orelse return null;
         var arena: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena.deinit();
-        const rows = ledger_mod.laneOf(arena.allocator(), p, session_id, lane_mod.F2F_HISTORY) catch return;
-        const msgs = arena.allocator().alloc(lane_mod.Message, rows.len) catch return;
+        const rows = ledger_mod.lane(arena.allocator(), p, from_run, null, lane_mod.F2F_HISTORY) catch return null;
+        const msgs = arena.allocator().alloc(lane_mod.Message, rows.len) catch return null;
         for (rows, msgs, 1..) |r, *m, id| m.* = .{
             .id = @intCast(id),
             .from = r.who orelse "?",
             .text = r.text orelse "",
             .at = r.at,
-            .host = if (r.who) |w| std.mem.eql(u8, w, "host") else false,
+            .host = isHost(r),
         };
-        self.lane.restore(msgs) catch return;
+        self.lane.restore(msgs) catch return null;
         if (rows.len > 0) std.debug.print("[lane] {d} lines back from the ledger, for {s}\n", .{ rows.len, session_id });
+        return from_run;
+    }
+
+    fn isHost(r: ledger_mod.Row) bool {
+        return if (r.who) |w| std.mem.eql(u8, w, "host") else false;
     }
 
     fn removeSnapshot(self: *Server) void {
