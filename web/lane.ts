@@ -1,3 +1,5 @@
+import { markSeen, seen } from './seen.js'
+
 // The f2f lane, as a chat surface rather than a log: who is here, who is
 // typing, what arrived while you were looking at the terminal, and what you
 // typed that has not come back yet.
@@ -47,6 +49,10 @@ const typing = new Map<string, number>()
 
 let me = 'bozo'
 let shown = false
+// Whether the ledger may hold lines older than the first one here, and whether
+// a page of them has been asked for and not answered yet.
+let olderMore = false
+let olderAsked = false
 let live = true
 let unseen = 0
 // The id of the first line that landed while you were somewhere else, so the
@@ -82,6 +88,7 @@ export function mountLane(parts: LaneDom, hooks: {
   dom.scroll.addEventListener('scroll', () => {
     atBottom = dom.scroll.scrollTop + dom.scroll.clientHeight >= dom.scroll.scrollHeight - 40
     if (atBottom) dom.jump.hidden = true
+    if (dom.scroll.scrollTop < 80) askOlder()
   })
 
   dom.jump.addEventListener('click', () => {
@@ -106,7 +113,13 @@ export function laneLive(up: boolean): void {
 export function laneSeed(msgs: F2fMessage[]): void {
   lane.length = 0
   lane.push(...msgs)
-  unseen = shown ? 0 : lane.length
+  olderMore = lane.length > 0
+  olderAsked = false
+  const last = seen('f2f')
+  if (shown || last === undefined) {
+    unseen = 0
+    markLaneSeen()
+  } else unseen = lane.filter((m) => m.at > last).length
   onUnseen(unseen)
   render()
   if (shown) toBottom()
@@ -126,7 +139,7 @@ export function laneSaid(msg: F2fMessage, nonce?: string): void {
     unseen++
     if (unreadFrom === null) unreadFrom = msg.id
     onUnseen(unseen)
-  }
+  } else markLaneSeen()
   render()
   if (shown && (atBottom || msg.from === me)) toBottom()
   else if (shown) nudge()
@@ -182,11 +195,34 @@ export function laneShown(next: boolean): void {
   }
   unseen = 0
   onUnseen(0)
+  markLaneSeen()
   atBottom = true
   dom.jump.hidden = true
   render()
   toBottom()
   dom.input.focus()
+}
+
+// A page of lines from before the first one here, kept where you were reading.
+export function laneOlder(lines: F2fMessage[], more: boolean): void {
+  olderAsked = false
+  olderMore = more && lines.length > 0
+  if (!lines.length) return
+  const from = dom.scroll.scrollHeight - dom.scroll.scrollTop
+  lane.unshift(...lines)
+  render()
+  dom.scroll.scrollTop = dom.scroll.scrollHeight - from
+}
+
+function askOlder(): void {
+  if (!olderMore || olderAsked || !live || !lane.length) return
+  olderAsked = true
+  send({ type: 'f2f:older', before: lane[0].at })
+}
+
+function markLaneSeen(): void {
+  const last = lane.at(-1)
+  if (last) markSeen('f2f', last.at)
 }
 
 function say(text: string): void {

@@ -1,9 +1,10 @@
 import { Terminal } from '@xterm/xterm'
 import '@xterm/xterm/css/xterm.css'
 
+import { markSeen, seen } from './seen.js'
 import { mountCircus, renderCircus } from './circus.js'
 import {
-  laneHere, laneLive, laneMe, laneSaid, laneSeed, laneShown, laneTyping, mountLane,
+  laneHere, laneLive, laneMe, laneOlder, laneSaid, laneSeed, laneShown, laneTyping, mountLane,
 } from './lane.js'
 
 const params = new URLSearchParams(location.search)
@@ -106,6 +107,7 @@ function setView(next: View): void {
   if (next === 'circus') drawCircus()
   if (next === 'history') {
     unseen.history = 0
+    markHistorySeen()
     renderHistory()
     el.history.scrollTop = el.history.scrollHeight
   }
@@ -164,6 +166,23 @@ function appendTurn(entry: TranscriptEntry): void {
   el.historyList.querySelector('.history-empty')?.remove()
   el.historyList.appendChild(turnElement(entry))
   if (showing === 'history' && atBottom) el.history.scrollTop = el.history.scrollHeight
+}
+
+// Turns since the newest one this browser showed you; on a first visit, none.
+function newTurns(): number {
+  const last = seen('history')
+  if (last === undefined) {
+    markHistorySeen()
+    return 0
+  }
+  return turns.filter((t) => t.at !== undefined && t.at > last).length
+}
+
+function markHistorySeen(): void {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const at = turns[i].at
+    if (at !== undefined) return markSeen('history', at)
+  }
 }
 
 function renderHistory(): void {
@@ -644,6 +663,9 @@ function handle(msg: ServerMessage): void {
       outboxMode = msg.mode
       renderOutbox()
       break
+    case 'f2f:older':
+      laneOlder(msg.lines, msg.more)
+      break
     case 'f2f':
       laneSaid(msg.msg, msg.nonce)
       break
@@ -677,14 +699,18 @@ function handle(msg: ServerMessage): void {
     case 'transcript:history':
       turns.length = 0
       turns.push(...msg.entries)
-      if (showing === 'history') renderHistory()
-      else unseen.history = turns.length
+      if (showing === 'history') {
+        renderHistory()
+        markHistorySeen()
+      } else unseen.history = newTurns()
       renderTabs()
       break
     case 'transcript':
       turns.push(msg.entry)
-      if (showing === 'history') appendTurn(msg.entry)
-      else unseen.history++
+      if (showing === 'history') {
+        appendTurn(msg.entry)
+        markHistorySeen()
+      } else unseen.history++
       renderTabs()
       break
   }

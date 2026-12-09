@@ -255,6 +255,11 @@ type ServerMessage =
   | { type: 'bye'; text: string }
   | { type: 'transcript'; entry: TranscriptEntry }
   | { type: 'transcript:history'; entries: TranscriptEntry[] }
+  // A page of lane lines from before the ones a bozo has, read from the ledger
+  // through the runs this conversation continues. Their ids are the ledger's
+  // row ids negated, so they never meet a live line's. more says another page
+  // may follow.
+  | { type: 'f2f:older'; lines: F2fMessage[]; more: boolean }
   | PolicyBroadcast
 
 /* ── bozo to ringmaster ─────────────────────────────────────────────────── */
@@ -273,6 +278,8 @@ type BozoMessage =
   | { type: 'here'; idle?: boolean }
   | { type: 'typing' }
   | { type: 'scrollback'; lines?: number }
+  // Lane lines older than before (ms), a page at a time.
+  | { type: 'f2f:older'; before: number }
   // The whiteface half of the vocabulary, shaped like a control request minus
   // the cmd key, which the ringmaster fills in from the type.
   | { type: 'list' | 'approve-next' | 'deny-next' | 'approve-all' | 'deny-all' }
