@@ -378,6 +378,39 @@ scenario('host --resume brings back the lane its conversation left, and a restar
   assert.match(starts.at(-1)!, /--verbose/)
 })
 
+scenario('f2f:older pages the lane back past the greeting, and through the run a resume continued', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  for (let i = 0; i < 60; i++) alice.send({ type: 'f2f', text: `line ${i}`, nonce: `n${i}` })
+  await alice.waitFor((m) => m.type === 'f2f' && m.msg.text === 'line 59')
+
+  const bob = await s.bozo('bob')
+  await bob.ready()
+  const greeting = (await bob.waitFor((m) => m.type === 'hoink')).f2f
+  assert.equal(greeting.length, 50)
+  bob.send({ type: 'f2f:older', before: greeting[0].at })
+  const page = await bob.waitFor((m) => m.type === 'f2f:older')
+  const texts = page.lines.map((l: any) => l.text)
+  for (let i = 0; i < 10; i++) assert.ok(texts.includes(`line ${i}`), `line ${i} came back`)
+  assert.equal(page.more, false)
+  assert.ok(page.lines.every((l: any) => l.id < 0), 'ledger lines never take a live id')
+
+  const id: string = await until('claude to name its session', 10_000, async () => (await s.snapshot().catch(() => null))?.claude?.sessionId ?? undefined)
+  await until('the ledger to name it', 10_000, async () => (new RegExp(`claude\\s+${id}`).test(await s.cli('log', '--session', s.name)) ? true : undefined))
+  await s.cli('stop', '--session', s.name)
+  await Promise.race([bob.closed, sleep(5000)])
+
+  await s.host(['--resume', id])
+  assert.match(await s.cli('log', '--session', s.name), new RegExp(`resumed\\s+${id}`))
+  const carol = await s.bozo('carol')
+  await carol.ready()
+  const seeded = (await carol.waitFor((m) => m.type === 'hoink')).f2f
+  assert.equal(seeded.at(-1).text, 'line 59')
+  carol.send({ type: 'f2f:older', before: seeded[0].at })
+  const before = await carol.waitFor((m) => m.type === 'f2f:older')
+  assert.ok(before.lines.some((l: any) => l.text === 'line 0'), 'the earlier run is still there to scroll to')
+})
+
 scenario('a host that resumes nothing starts with an empty lane', {}, async (s) => {
   const alice = await s.bozo('alice')
   await alice.ready()
