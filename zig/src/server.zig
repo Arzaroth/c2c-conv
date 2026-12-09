@@ -94,6 +94,7 @@ const Conn = struct {
 
 const TYPING_MS = 2000;
 const F2F_GREETING = 50;
+const F2F_PAGE = 100;
 
 const WHITEFACE_COMMANDS = [_][]const u8{
     "list",    "mode",       "approve", "deny", "approve-next", "deny-next", "approve-all", "deny-all",
@@ -306,6 +307,22 @@ pub const Server = struct {
 
     fn isHost(r: ledger_mod.Row) bool {
         return if (r.who) |w| std.mem.eql(u8, w, "host") else false;
+    }
+
+    // Lines older than the lane holds, from the ledger. Their ids are the
+    // ledger's row ids negated, so they never meet a live line's.
+    fn sendOlder(self: *Server, conn: *Conn, before: i64) void {
+        const Older = struct { id: i64, from: []const u8, text: []const u8, at: i64, host: bool };
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const p = self.path("ledger.sqlite") catch return;
+        defer self.gpa.free(p);
+        const live_run = (ledger_mod.latestRun(p) catch null) orelse return self.sendJson(conn, .{ .type = "f2f:older", .lines = &[_]Older{}, .more = false });
+        const rows = ledger_mod.lane(a, p, live_run, before, F2F_PAGE) catch return self.sendJson(conn, .{ .type = "f2f:older", .lines = &[_]Older{}, .more = false });
+        const lines = a.alloc(Older, rows.len) catch return;
+        for (rows, lines) |r, *l| l.* = .{ .id = -r.id, .from = r.who orelse "?", .text = r.text orelse "", .at = r.at, .host = isHost(r) };
+        self.sendJson(conn, .{ .type = "f2f:older", .lines = lines, .more = rows.len == F2F_PAGE });
     }
 
     fn removeSnapshot(self: *Server) void {
@@ -981,6 +998,13 @@ pub const Server = struct {
             for (self.conns.items) |other| {
                 if (other != conn and other.hoinked) self.sendJson(other, .{ .type = "typing", .bozo = &conn.id, .name = conn.name });
             }
+        } else if (std.mem.eql(u8, kind, "f2f:older")) {
+            const before: i64 = if (obj.get("before")) |v| switch (v) {
+                .integer => |i| i,
+                .float => |f| if (std.math.isFinite(f)) @intFromFloat(@max(@min(f, 9e15), -9e15)) else return,
+                else => return,
+            } else return;
+            self.sendOlder(conn, before);
         } else if (std.mem.eql(u8, kind, "refresh")) {
             self.sendScreen(conn);
         } else if (std.mem.eql(u8, kind, "scrollback")) {
