@@ -14,14 +14,16 @@ than adding to it.
 - **A bigtop image.** `docker build --target bigtop` makes an image with the
   binary alone that runs `c2c bigtop` as an unprivileged user, and
   `mise run docker:bigtop` pushes it to `git.arzaroth.com/arzaroth/c2c-bigtop`.
-  The full image is unchanged.
+  Both images build the binary for a baseline CPU, so they run on machines
+  older than the one that built them. The full image is otherwise unchanged.
 - **Older lane lines as you scroll up.** The f2f tab loads 100 more lines
   from the ledger each time you reach the top, back through the earlier runs
   of the same conversation.
 - **`host --resume` brings the lane back.** Hosting with
   `-- --resume <session id>` refills the f2f lane with the last 200 lines of
-  the run that hosted that conversation. The ledger now records which claude
-  session each run hosts (a `claude` row); for an older ledger, the last run
+  that conversation's runs. The ledger now records which claude session each
+  run hosts (a `claude` row) and which earlier run a resumed one continues (a
+  `resumed` row), and `c2c log` shows both; for an older ledger, the last run
   stands in.
 
 ### Fixed
@@ -29,11 +31,8 @@ than adding to it.
 - **The f2f and history badges counted the whole greeting** as unread on
   every join. They now count only what this browser has not shown you, per
   room; a first visit counts nothing.
-
 - **A restart passed `--resume` twice** when the session was hosted with
   `-- --resume <id>`. `c2c host` now splits it off claude's arguments.
-- **The bigtop image ran only on CPUs like the build machine's.** Its binary is
-  built for a baseline CPU; a native build died with SIGILL on an older Xeon.
 
 ## [0.4.0] - 2026-11-23
 

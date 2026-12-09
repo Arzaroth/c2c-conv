@@ -63,7 +63,7 @@ c2c --version                      # c2c-conv 0.4.0
 
 `mise tasks` lists the rest: `deps`, `build`, `test`, `check`, `host`, `local`,
 `bigtop`, `zavatta`, `status`, `invite`, `stop`, `uninstall`, `docker:build`,
-`docker:host`. Everything that runs code builds first, so there is no stale
+`docker:host`, `docker:bigtop`. Everything that runs code builds first, so there is no stale
 binary trap.
 
 `mise run check` type-checks the client and the suite and compiles the server.

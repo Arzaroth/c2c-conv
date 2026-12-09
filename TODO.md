@@ -3,6 +3,10 @@
 What is left, and why each thing is worth doing. Grounded in the code as it
 stands after the Zig server replaced the TS one and tmux.
 
+Done in v0.4.1: a bigtop-only image; `host -- --resume` brings the f2f lane
+back with the conversation, and the lane pages older lines from the ledger as
+you scroll up; badges count only what you have not seen.
+
 Done in v0.4.0: the server is one Zig binary on libghostty-vt
 with the client embedded and no tmux, and 0.3.6's reserved rooms, waiting
 bozos, `/clear` following, unsubmitted detection and full-screen scrollback
