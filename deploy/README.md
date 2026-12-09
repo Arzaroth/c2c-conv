@@ -24,7 +24,7 @@ the `Dockerfile` (the binary on `debian:bookworm-slim`, as uid 65532, on
 ```yaml
 services:
   bigtop:
-    image: git.arzaroth.com/arzaroth/c2c-bigtop:0.4.0
+    image: git.arzaroth.com/arzaroth/c2c-bigtop:0.4.1
     restart: always
     command: ["--rooms", "/etc/c2c-bigtop/rooms.json"]
     volumes:

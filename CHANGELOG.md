@@ -9,6 +9,8 @@ than adding to it.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-09
+
 ### Added
 
 - **A bigtop image.** `docker build --target bigtop` makes an image with the
@@ -28,6 +30,10 @@ than adding to it.
 
 ### Fixed
 
+- **The page could arrive cut off** over loopback, an ssh forward or a
+  tunnel when the browser read slowly: the ringmaster dropped a finished HTTP
+  response two seconds after it began rather than two seconds after the reader
+  stopped taking bytes. Pages served by a bigtop were not affected.
 - **The f2f and history badges counted the whole greeting** as unread on
   every join. They now count only what this browser has not shown you, per
   room; a first visit counts nothing.
