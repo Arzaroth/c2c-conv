@@ -903,6 +903,7 @@ pub const Server = struct {
         conn.out.appendSlice(self.gpa, head) catch return self.drop(conn);
         if (with_body) conn.out.appendSlice(self.gpa, body) catch return self.drop(conn);
         conn.closing = true;
+        conn.closing_at = clock.monoMs();
         self.flush(conn);
     }
 
@@ -1150,6 +1151,7 @@ pub const Server = struct {
         while (conn.out.items.len > 0) {
             const n = sys.send(conn.fd, conn.out.items) catch return self.drop(conn);
             if (n == 0) return;
+            if (conn.closing) conn.closing_at = clock.monoMs();
             const rest = conn.out.items.len - n;
             std.mem.copyForwards(u8, conn.out.items[0..rest], conn.out.items[n..]);
             conn.out.shrinkRetainingCapacity(rest);
@@ -1194,6 +1196,8 @@ pub const Server = struct {
     fn reap(self: *Server) void {
         // A peer that stops reading would otherwise keep a closed connection's
         // close frame, and the connection, forever: there is no heartbeat here.
+        // The grace runs from the last byte it took, so a slow reader of a big
+        // response is not cut off mid-body.
         const now = clock.monoMs();
         for (self.conns.items) |conn| if (conn.closing and !conn.dead and now - conn.closing_at > CLOSE_GRACE_MS) self.drop(conn);
         var i: usize = 0;
