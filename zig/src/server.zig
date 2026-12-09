@@ -35,6 +35,7 @@ pub const Config = struct {
     outbox_mode: outbox.Mode = .drain,
     // claude's own arguments, without --resume: what the snapshot keeps.
     claude_args: []const []const u8 = &.{},
+    resume_id: ?[]const u8 = null,
     resumed: ?snapshot_mod.Snapshot = null,
     bigtop: ?snapshot_mod.Bigtop = null,
     tunnel: bool = false,
@@ -308,7 +309,7 @@ pub const Server = struct {
             .pending = pending,
             .outbox = queued.items,
             .f2f = self.lane.history(),
-            .claude = .{ .sessionId = self.tail.session_id, .cwd = self.cfg.cwd, .args = self.cfg.claude_args },
+            .claude = .{ .sessionId = self.tail.session_id orelse self.cfg.resume_id, .cwd = self.cfg.cwd, .args = self.cfg.claude_args },
             .bigtop = if (self.uplink) |u| .{ .url = u.url, .room = u.room, .key = u.key } else null,
             .tunnel = if (self.tunnel) |t| .{ .wanted = true, .pid = if (t.pid > 0) t.pid else null, .url = t.url } else .{},
         }) catch |err| std.debug.print("[snapshot] {s}\n", .{@errorName(err)});

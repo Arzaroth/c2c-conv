@@ -157,6 +157,7 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
         break :blk try arena.dupeSentinel(u8, std.mem.span(got), 0);
     };
 
+    const claude = try splitResume(arena, o.passthrough.items);
     try launch(init, dir, .{
         .session = o.session,
         .state_dir = dir,
@@ -166,10 +167,11 @@ pub fn host(init: std.process.Init, args: []const [:0]const u8) !void {
         .whiteface = whiteface,
         .mode = o.mode,
         .cwd = cwd,
-        .argv = try claudeArgv(arena, null, o.passthrough.items),
+        .argv = try claudeArgv(arena, claude.resume_id, claude.rest),
         .home = init.environ_map.get("HOME") orelse "/",
         .outbox_mode = o.outbox,
-        .claude_args = o.passthrough.items,
+        .claude_args = claude.rest,
+        .resume_id = claude.resume_id,
         .bigtop = if (o.bigtop) |url| .{ .url = url, .room = o.room orelse o.session, .key = room_key } else null,
         .tunnel = o.tunnel,
         .cloudflared = try @import("tunnel.zig").resolve(arena, init.environ_map, cwd),
@@ -309,16 +311,64 @@ fn noteDialog(arena: std.mem.Allocator, dir: []const u8) void {
     }
 }
 
+const ClaudeArgs = struct {
+    resume_id: ?[]const u8 = null,
+    rest: []const []const u8,
+};
+
+// A bare --resume opens claude's picker and stays in the rest.
+fn splitResume(arena: std.mem.Allocator, args: []const []const u8) !ClaudeArgs {
+    var rest: std.ArrayList([]const u8) = .empty;
+    var id: ?[]const u8 = null;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        const resume_flag = std.mem.eql(u8, a, "--resume") or std.mem.eql(u8, a, "-r");
+        if (resume_flag and i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
+            id = args[i + 1];
+            i += 1;
+        } else if (std.mem.startsWith(u8, a, "--resume=")) {
+            id = a["--resume=".len..];
+        } else try rest.append(arena, a);
+    }
+    return .{ .resume_id = id, .rest = rest.items };
+}
+
 fn claudeArgv(arena: std.mem.Allocator, resume_id: ?[]const u8, args: []const []const u8) ![]const ?[*:0]const u8 {
+    const split = try splitResume(arena, args);
     var argv: std.ArrayList(?[*:0]const u8) = .empty;
     try argv.append(arena, "claude");
-    if (resume_id) |id| {
+    if (resume_id orelse split.resume_id) |id| {
         try argv.append(arena, "--resume");
         try argv.append(arena, (try arena.dupeSentinel(u8, id, 0)).ptr);
     }
-    for (args) |p| try argv.append(arena, (try arena.dupeSentinel(u8, p, 0)).ptr);
+    for (split.rest) |p| try argv.append(arena, (try arena.dupeSentinel(u8, p, 0)).ptr);
     try argv.append(arena, null);
     return argv.items;
+}
+
+test "--resume is taken out of claude's arguments, once, whichever way it is spelled" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const spaced = try splitResume(a, &.{ "--model", "opus", "--resume", "abc", "--verbose" });
+    try std.testing.expectEqualStrings("abc", spaced.resume_id.?);
+    try std.testing.expectEqual(@as(usize, 3), spaced.rest.len);
+    try std.testing.expectEqualStrings("--verbose", spaced.rest[2]);
+    try std.testing.expectEqualStrings("def", (try splitResume(a, &.{"--resume=def"})).resume_id.?);
+    try std.testing.expectEqualStrings("ghi", (try splitResume(a, &.{ "-r", "ghi" })).resume_id.?);
+
+    const picker = try splitResume(a, &.{ "--resume", "--model", "opus" });
+    try std.testing.expect(picker.resume_id == null);
+    try std.testing.expectEqual(@as(usize, 3), picker.rest.len);
+
+    const argv = try claudeArgv(a, "abc", &.{ "--resume", "abc", "--model", "opus" });
+    var resumes: usize = 0;
+    for (argv) |p| if (p) |s| {
+        if (std.mem.eql(u8, std.mem.span(s), "--resume")) resumes += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), resumes);
 }
 
 // Forks the server into its own session, logging to the state dir, and
