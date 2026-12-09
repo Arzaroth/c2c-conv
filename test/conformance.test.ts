@@ -353,6 +353,46 @@ scenario('restart keeps the links, the lane and the held queue', {}, async (s) =
   await assertClaudeCameBack(s)
 })
 
+scenario('host --resume brings back the lane its conversation left, and a restart resumes once', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  alice.send({ type: 'f2f', text: 'still here', nonce: 'n' })
+  await alice.waitFor((m) => m.type === 'f2f')
+  const id: string = await until('claude to name its session', 10_000, async () => (await s.snapshot().catch(() => null))?.claude?.sessionId ?? undefined)
+  await until('the ledger to name it', 10_000, async () => (new RegExp(`claude\\s+${id}`).test(await s.cli('log', '--session', s.name)) ? true : undefined))
+  await s.cli('stop', '--session', s.name)
+  await Promise.race([alice.closed, sleep(5000)])
+
+  await s.host(['--resume', id, '--verbose'])
+  const bob = await s.bozo('bob')
+  await bob.ready()
+  const hoink = await bob.waitFor((m) => m.type === 'hoink')
+  assert.ok(hoink.f2f.some((l: any) => l.text === 'still here'), 'the lane came back')
+
+  await s.cli('restart', '--session', s.name)
+  const starts = await until('claude to be resumed', 15_000, async () => {
+    const all = await s.starts()
+    return all.length === 3 ? all : undefined
+  })
+  assert.equal(starts.at(-1)!.match(/--resume/g)?.length, 1, 'a restart passes --resume once')
+  assert.match(starts.at(-1)!, /--verbose/)
+})
+
+scenario('a host that resumes nothing starts with an empty lane', {}, async (s) => {
+  const alice = await s.bozo('alice')
+  await alice.ready()
+  alice.send({ type: 'f2f', text: 'gone with the run', nonce: 'n' })
+  await alice.waitFor((m) => m.type === 'f2f')
+  await s.cli('stop', '--session', s.name)
+  await Promise.race([alice.closed, sleep(5000)])
+
+  await s.host()
+  const bob = await s.bozo('bob')
+  await bob.ready()
+  const hoink = await bob.waitFor((m) => m.type === 'hoink')
+  assert.deepEqual(hoink.f2f, [])
+})
+
 scenario('a crashed server comes back from its snapshot', {}, async (s) => {
   const alice = await s.bozo('alice')
   await alice.ready()

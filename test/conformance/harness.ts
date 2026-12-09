@@ -140,9 +140,12 @@ export class Session {
     await this.host()
   }
 
-  // Hosts the session again with the same arguments, after a stop.
-  async host(): Promise<void> {
-    await this.cli(...this.#hostArgs)
+  // Hosts the session again with the same arguments, after a stop, or with
+  // claude's arguments swapped for `claudeArgs`.
+  async host(claudeArgs?: string[]): Promise<void> {
+    const cut = this.#hostArgs.indexOf('--')
+    const own = cut === -1 ? this.#hostArgs : this.#hostArgs.slice(0, cut)
+    await this.cli(...(claudeArgs === undefined ? this.#hostArgs : [...own, ...(claudeArgs.length ? ['--', ...claudeArgs] : [])]))
     if (this.#bigtop) {
       await until('the room to have its host', 15_000, async () => {
         const status = await this.ctl('status').catch(() => '')
@@ -250,6 +253,10 @@ export class Session {
 
   async meta(): Promise<any> {
     return JSON.parse(await readFile(join(this.#env.HOME!, '.c2c-conv', this.name, 'ringmaster.json'), 'utf8'))
+  }
+
+  async snapshot(): Promise<any> {
+    return JSON.parse(await readFile(join(this.#env.HOME!, '.c2c-conv', this.name, 'snapshot.json'), 'utf8'))
   }
 
   get home(): string {
