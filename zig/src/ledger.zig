@@ -194,7 +194,7 @@ const LANE = "WITH RECURSIVE " ++ RUNS ++
     \\)
     \\SELECT id, at, kind, who, bozo, ref, text FROM (
     \\  SELECT e.* FROM events e JOIN chain c ON e.id > c.id AND (c.next IS NULL OR e.id < c.next)
-    \\  WHERE e.kind = 'f2f' AND e.at < ?2
+    \\  WHERE e.kind = 'f2f' AND e.at <= ?2
     \\  ORDER BY e.id DESC LIMIT ?3
     \\) ORDER BY id
 ;
@@ -227,8 +227,9 @@ pub fn latestRun(path: [:0]const u8) !?i64 {
     return oneId(path, LATEST_RUN, null);
 }
 
-// The newest `limit` f2f lines older than `before` (ms) in run `run` and the
-// runs it continues, oldest first.
+// The newest `limit` f2f lines at or before `before` (ms) in run `run` and the
+// runs it continues, oldest first. Lines share a millisecond, so the one the
+// cursor came from comes back too, for the reader to drop.
 pub fn lane(arena: std.mem.Allocator, path: [:0]const u8, run: i64, before: ?i64, limit: i64) ![]Row {
     const db = try openRead(path);
     defer _ = c.sqlite3_close(db);
@@ -385,11 +386,11 @@ test "a resumed run continues the lane of the run it seeded from, a page at a ti
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("november", all[0].text.?);
     try std.testing.expectEqualStrings("today", all[2].text.?);
-    const page = try lane(a, path, run, 9, 1);
+    const page = try lane(a, path, run, 8, 1);
     try std.testing.expectEqualStrings("december", page[0].text.?);
     const older = try lane(a, path, run, page[0].at, 10);
-    try std.testing.expectEqual(@as(usize, 1), older.len);
+    try std.testing.expectEqual(@as(usize, 2), older.len);
     try std.testing.expectEqualStrings("november", older[0].text.?);
-    try std.testing.expectEqual(@as(usize, 0), (try lane(a, path, run, 4, 10)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try lane(a, path, run, 3, 10)).len);
     try std.testing.expectEqual(run, (try runOf(path, "conv-a")).?);
 }

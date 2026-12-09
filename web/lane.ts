@@ -206,10 +206,11 @@ export function laneShown(next: boolean): void {
 // A page of lines from before the first one here, kept where you were reading.
 export function laneOlder(lines: F2fMessage[], more: boolean): void {
   olderAsked = false
-  olderMore = more && lines.length > 0
-  if (!lines.length) return
+  const fresh = lines.filter((l) => !lane.some((m) => m.at === l.at && m.from === l.from && m.text === l.text))
+  olderMore = more && fresh.length > 0
+  if (!fresh.length) return
   const from = dom.scroll.scrollHeight - dom.scroll.scrollTop
-  lane.unshift(...lines)
+  lane.unshift(...fresh)
   render()
   dom.scroll.scrollTop = dom.scroll.scrollHeight - from
 }

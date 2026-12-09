@@ -278,7 +278,8 @@ type BozoMessage =
   | { type: 'here'; idle?: boolean }
   | { type: 'typing' }
   | { type: 'scrollback'; lines?: number }
-  // Lane lines older than before (ms), a page at a time.
+  // Lane lines at or before `before` (ms), a page at a time; the receiver drops
+  // the ones it already holds.
   | { type: 'f2f:older'; before: number }
   // The whiteface half of the vocabulary, shaped like a control request minus
   // the cmd key, which the ringmaster fills in from the type.
