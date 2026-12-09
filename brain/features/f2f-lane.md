@@ -21,7 +21,10 @@ path to the pane at all, and that is the specification
   collapsed onto one line and capped at 2000 chars (`MAX_F2F_TEXT`); the hoink
   carries the last 50 (`F2F_GREETING`) so a late joiner sees the conversation.
   The lane survives a [restart](restart.md) and every line is in the
-  [ledger](ledger.md).
+  [ledger](ledger.md). A `c2c host -- --resume <id>` after a stop refills it
+  from the ledger with the last 200 lines of the run that hosted that
+  conversation (`ledger.laneOf`, `Server.laneFromLedger`); a host that resumes
+  nothing starts with an empty lane.
 
 ## It knows who is in it
 

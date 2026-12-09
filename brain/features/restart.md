@@ -20,7 +20,7 @@ was kept.
 
 | | |
 |---|---|
-| the conversation | `claude --resume` with the id from claude's descriptor ([history.md](history.md)); claude writes one only as a session of its own, which is why the PTY clears a parent Claude Code session's markers when c2c is run from inside one ([../architecture/pane.md](../architecture/pane.md#the-pty)) |
+| the conversation | `claude --resume` with the id from claude's descriptor ([history.md](history.md)), or the `--resume` the host was started with until the descriptor is read. `c2c host` splits `--resume` off claude's arguments, so the snapshot's `args` never carry it and a restart passes it once; claude writes a descriptor only as a session of its own, which is why the PTY clears a parent Claude Code session's markers when c2c is run from inside one ([../architecture/pane.md](../architecture/pane.md#the-pty)) |
 | bozo token, port, bind address | every link handed out keeps working |
 | whiteface secret | the whiteface link too, and its holder reclaims the role on reconnect |
 | the cloudflared tunnel | same URL, when the old process is still a tunnel to this port ([transports](../architecture/transports.md#a-cloudflared-tunnel)); else a new one |

@@ -301,6 +301,19 @@ is read from the descriptor claude writes at start, not the transcript: the
 transcript only appears with the first message, and a restart before anyone
 spoke came back with no conversation to resume.
 
+### 0022 A resumed conversation gets its lane back from the ledger
+
+`--resume` brought claude's conversation back after a stop but not the lane,
+which only lived in the server and its snapshot, and a stop removes the
+snapshot. So hosting with `-- --resume <id>` seeds the lane, once at start,
+from the ledger: the f2f lines of the run whose `claude` row names that id.
+The ledger stays a record: nothing waits on it, and a missing or unreadable
+one costs the lines, not the session. Rejected: **keeping the snapshot after a
+stop**, which would also bring back the held queue, the outbox and a tunnel a
+stop is meant to end; and **matching runs by session name alone**, since one
+name hosts many conversations over time. A ledger from before `claude` rows
+falls back to its last run, the one a resume almost always means.
+
 ### 0019 One binary, nothing to install
 
 0007's point was supply chain surface and a checkout that runs with nothing

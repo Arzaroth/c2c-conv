@@ -208,6 +208,10 @@ directory. Every link you handed out keeps working (the whiteface link and the
 tunnel URL too), and the f2f lane, the held messages and the outbox come back
 with their ids. Browsers and agents reconnect on their own.
 
+After a stop, `c2c host -- --resume <session id>` picks the conversation back
+up, and the f2f lane with it: the last 200 lines that conversation's run left,
+read from the ledger.
+
 Two things are dropped. Whatever was in flight when the old server went: a
 running tool call, an open dialog. And per-bozo trust, which belongs to a
 connection; whoever you trusted is back on the room default until you say

@@ -15,6 +15,18 @@ than adding to it.
   binary alone that runs `c2c bigtop` as an unprivileged user, and
   `mise run docker:bigtop` pushes it to `git.arzaroth.com/arzaroth/c2c-bigtop`.
   The full image is unchanged.
+- **`host --resume` brings the lane back.** Hosting with
+  `-- --resume <session id>` refills the f2f lane with the last 200 lines of
+  the run that hosted that conversation. The ledger now records which claude
+  session each run hosts (a `claude` row); for an older ledger, the last run
+  stands in.
+
+### Fixed
+
+- **A restart passed `--resume` twice** when the session was hosted with
+  `-- --resume <id>`. `c2c host` now splits it off claude's arguments.
+- **The bigtop image ran only on CPUs like the build machine's.** Its binary is
+  built for a baseline CPU; a native build died with SIGILL on an older Xeon.
 
 ## [0.4.0] - 2026-11-23
 
