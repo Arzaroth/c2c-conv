@@ -1,6 +1,6 @@
 ---
 name: release
-description: Cut a c2c-conv release, the whole shebang - pick the bump by the project's pre-1.0 rule (minor only when an existing checkout breaks), docs sweep (CHANGELOG, README, TODO, CLAUDE.md, brain/), bump package.json, full local gate with tmux, [master] chore(release) commit with a prose body, annotated vX.Y.Z tag, then push only when told. Use when the user says "cut a release", "release 0.3.3", "ship a version", or "the whole release shebang" in this repository.
+description: Cut a c2c-conv release, the whole shebang - pick the bump by the project's pre-1.0 rule (minor only when an existing checkout breaks), docs sweep (CHANGELOG, README, TODO, CLAUDE.md, brain/), bump package.json, full local gate with tmux, [<branch>] chore(release) commit with a prose body, annotated vX.Y.Z tag, then push only when told. Use when the user says "cut a release", "release 0.3.3", "ship a version", or "the whole release shebang" in this repository.
 ---
 
 # Cutting a c2c-conv release
@@ -12,8 +12,7 @@ commit before it is pushed.
 
 ## 1. Pre-flight
 
-- On `master`, tree clean, up to date with `origin/master` (Forgejo; GitHub is a
-  push mirror). Feature work for this release is merged.
+- Start a clean release branch from GitHub `origin/master`. Feature work for this release is merged.
 - Previous version: `git describe --tags --abbrev=0` (tags are `vX.Y.Z`).
   Check that `package.json`'s version has a tag: a `chore(release)` commit
   without its tag means an earlier release was never tagged
@@ -44,7 +43,7 @@ commit before it is pushed.
   what was done since; move it to the new version and tick or drop shipped items.
 - **`CLAUDE.md` / `brain/`**: run the `brain` skill's audit scoped to what the
   release touched.
-- Commit anything here as its own layer, `[master] docs(release): ...`, before
+- Commit anything here as its own layer, `[<branch>] docs(release): ...`, before
   the bump.
 
 ## 3. Bump
@@ -70,34 +69,22 @@ it. CI runs the same steps, but only after the push, so this is the gate the
 release commit gets before it is public. Then smoke the built CLI:
 `node dist/src/cli.js --version` prints the new version.
 
-## 5. Commit and tag
+## 5. Commit and open a PR
+
+Commit the bump on the release branch. Explain the bump and changed defaults in
+the commit body. Use babysit-pr to land the reviewed PR through GitHub.
+
+## 6. Publish only when authorized
+
+Fetch GitHub master and verify the merged SHA, version and changelog.
+Create the annotated tag at that exact commit and push only that tag when authorized.
 
 ```bash
-git commit -am "[master] chore(release): x.y.z" -m "<body>"
-git tag -a vx.y.z -m "c2c-conv x.y.z - <theme>"
+git tag -a vx.y.z "${integrated_sha:?}" -m "c2c-conv x.y.z - <theme>"
+git push origin vx.y.z
 ```
 
-The body is short prose, not a copy of the changelog. It opens by saying why the
-bump is a patch or a minor under the pre-1.0 rule, then calls out anything that
-**changed rather than appeared** - an output, a default, a behaviour someone may
-rely on. End with the Co-Authored-By trailer. Read
-`git log -1 --format=%B v<last>` and `git tag -n9 v<last>` for the tone. The tag
-message is one line: `c2c-conv x.y.z - ` and the theme, the features named
-plainly.
-
-## 6. Push (only when told)
-
-The user pushes deliberately, one batch at a time. Stop after tagging and report
-what is ready. When they say to push:
-
-```bash
-git push origin master --follow-tags
-```
-
-Then CI runs on the GitHub mirror once Forgejo syncs it:
-`gh run list -R Arzaroth/c2c-conv -L 1` and
-`gh run watch -R Arzaroth/c2c-conv <id> --exit-status`. If it goes red, fix on
-master in a new commit and cut the next patch; never move a pushed tag.
+Check CI on GitHub. Never move a published tag.
 
 ## Done when
 
