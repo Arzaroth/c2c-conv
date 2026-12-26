@@ -1,6 +1,6 @@
 ---
 name: feature-treatment
-description: Ship a finished c2c-conv feature branch the full way - rebase onto master, run a max-effort multi-agent review with c2c-conv's lenses (the gate, writing to the pane, tmux traps, the wire and its four consumers, limits), fix everything confirmed as new layers, update the brain/ knowledge base, pass the gate with real tmux, fast-forward master, cut a release, and remove the worktree. Use when the user says "feature treatment", "treat this branch", "review and merge this feature", or names a worktree or branch to ship.
+description: Ship a finished c2c-conv feature branch the full way - rebase onto master, run a max-effort multi-agent review with c2c-conv's lenses (the gate, writing to the pane, tmux traps, the wire and its four consumers, limits), fix everything confirmed as new layers, update the brain/ knowledge base, pass the gate with real tmux, merge through GitHub, cut a release, and remove the worktree. Use when the user says "feature treatment", "treat this branch", "review and merge this feature", or names a worktree or branch to ship.
 ---
 
 # Feature treatment
@@ -21,9 +21,7 @@ WT="$MAIN.worktrees/<branch>"
 
 ## 1. Rebase onto master
 
-The branch has no PR (the remote is Forgejo, and work lands on master by
-fast-forward), so it may be rewritten unless it has been pushed and someone
-reviewed it; then merge `master` in instead, or ask.
+Rebase unpublished work. Preserve reviewed commits by merging `origin/master` into the branch.
 
 ```bash
 cd "$WT" && git branch --show-current && git fetch origin && git rebase origin/master
@@ -120,24 +118,24 @@ the printed link, and exercise the change against a live claude, including a
 dialog and a drafted prompt box. Every expensive bug here lived where unit tests
 cannot reach. Re-count files against the 149 limit after the fixes.
 
-## 6. Merge
+## 6. Open a PR on GitHub
 
-```bash
-git -C "$MAIN" status --short          # the main checkout must be clean, on master
-git -C "$MAIN" merge --ff-only <branch>
-```
+Use the shared babysit-pr skill. Coordinate the review slot, push only the
+topic branch to GitHub origin and open a ready PR against master.
 
-The rebase made this a fast-forward. If the main checkout is dirty or on another
-branch, stop and ask rather than stashing the user's work. Do not push: the user
-pushes deliberately, and the release step stops before pushing too.
+## 7. Merge
 
-## 7. Release
+Verify the current head, checks, reviews and approvals, then merge through
+GitHub with the layered commits intact. Verify the resulting master.
+Forgejo pulls a read-only copy every eight hours.
 
-Run the `release` skill. Pick the bump by its pre-1.0 rule (minor only when an
+## 8. Release
+
+For an authorized release, run the `release` skill. Pick the bump by its pre-1.0 rule (minor only when an
 existing checkout breaks), not by "feature = minor". Skip only if the user says
 to batch it with the next one.
 
-## 8. Clean up
+## 9. Clean up
 
 ```bash
 wt remove <branch>
@@ -148,4 +146,4 @@ wt remove <branch>
 The feature is on master, the brain reflects it, the gate was green, a tag is
 ready (unless skipped), and the worktree is gone. Report the commits, the
 version and why it is that size, one line on what the review caught, and that
-nothing is pushed yet.
+the PR URL.

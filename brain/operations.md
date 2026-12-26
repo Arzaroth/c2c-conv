@@ -46,7 +46,7 @@ one every scenario skips ([architecture/testing.md](architecture/testing.md)).
 
 ## CI
 
-`.github/workflows/ci.yml`, on every push and pull request (GitHub mirror):
+`.github/workflows/ci.yml`, on every push and pull request (GitHub):
 `jdx/mise-action` installs node, pnpm and zig at the versions `mise.toml` pins,
 then `mise run check` and `mise run test`. There is no coverage floor and no
 release workflow.
@@ -62,8 +62,8 @@ A fourth stage, `bigtop`, is only built with `--target bigtop`: see
 
 ## Repository and remotes
 
-`origin` is the Forgejo repository; GitHub (`Arzaroth/c2c-conv`) is a push
-mirror, and the one CI runs on. Work lands on `master` as layered
+`origin` is GitHub (`Arzaroth/c2c-conv`). Forgejo pulls a read-only copy.
+Work lands through PRs to `master` as layered
 `[<branch>] type(scope): ...` commits.
 
 ## Releases
@@ -76,7 +76,7 @@ change that breaks an existing checkout**, everything additive is a patch (see
 [decisions.md](decisions.md#0013-pre-10-a-minor-means-a-checkout-breaks));
 dropping attach and tmux is one
 ([decisions.md](decisions.md#0017-no-attach-the-host-is-the-whiteface)). A
-release is a `[master] chore(release): x.y.z` commit whose body explains the
+release is a `[<branch>] chore(release): x.y.z` commit whose body explains the
 bump in prose, plus an annotated `vX.Y.Z` tag whose message, since 0.3.1, is
 `c2c-conv x.y.z - <theme>`. The project's `release` skill walks it.
 
